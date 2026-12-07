@@ -3,6 +3,7 @@ import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
+import { setImmediate } from "node:timers/promises";
 import { matchesReviewVisibility, requiredChecksUnavailable } from "../src/azure/reviews.ts";
 import { configure, digest, type Prefs } from "../src/config.ts";
 import { eventsIn, readCachedSnapshot, refresh, Store, transitions, type Snapshot } from "../src/monitor.ts";
@@ -199,6 +200,91 @@ function mockAzure() {
   };
   return { calls, state, fetcher };
 }
+
+test(
+  "refresh overlaps PRs, build lists, pipeline branches, and checks under a four-request cap",
+  { timeout: 5_000 },
+  async (t) => {
+    const folder = await folderFor(t);
+    const { fetcher, state } = mockAzure();
+    state.approval = "pending";
+    const initialReads = new Set<string>();
+    const firstWave = Promise.withResolvers<void>();
+    const definitions = Promise.withResolvers<void>();
+    const downstream = new Set<string>();
+    let inFlight = 0;
+    let peak = 0;
+    t.signal.addEventListener(
+      "abort",
+      () => {
+        firstWave.resolve();
+        definitions.resolve();
+      },
+      { once: true },
+    );
+    const fetch: typeof fetcher = async (resource, init) => {
+      const url = new URL(String(resource));
+      const path = url.pathname.split("/_apis/")[1];
+      const skip = url.searchParams.get("$skip");
+      const status = url.searchParams.get("statusFilter");
+      peak = Math.max(peak, ++inFlight);
+      try {
+        if (path === "build/definitions" || path === "build/builds" || (path === "git/pullrequests" && skip === "0")) {
+          initialReads.add(status ?? path);
+          if (initialReads.size === 4) firstWave.resolve();
+          await firstWave.promise;
+        }
+        if (path === "build/definitions") await definitions.promise;
+        if (
+          ["pipelines/environments", "release/definitions", "pipelines/approvals", "policy/evaluations"].includes(path)
+        ) {
+          downstream.add(path);
+          if (downstream.size === 4) definitions.resolve();
+        }
+        await setImmediate();
+        if (path === "git/pullrequests" && skip === "0") {
+          return Response.json({
+            value: [
+              {
+                pullRequestId: 1,
+                title: "Review",
+                status: "active",
+                repository: { id: "repo", name: "Repo", project: { id: guid } },
+                creationDate: finish,
+                reviewers: [{ id: guid }],
+              },
+            ],
+          });
+        }
+        return await fetcher(resource, init);
+      } finally {
+        inFlight--;
+      }
+    };
+    const result = await refresh(folder, prefs, false, { fetch, clock: () => now });
+    assert.equal(result.problem, undefined);
+    assert.equal(peak, 4);
+    assert.equal(downstream.size, 4);
+    assert.equal(result.snapshot?.reviews[0]?.requiredChecks, "no-failures");
+    assert.ok(result.snapshot?.rows.some(({ key }) => key === `approval:${approvalId}`));
+  },
+);
+
+test("a concurrent access denial revokes the cached snapshot even when another request fails", async (t) => {
+  const folder = await folderFor(t);
+  const { fetcher } = mockAzure();
+  const run = (fetch: typeof fetcher) => refresh(folder, prefs, false, { fetch, clock: () => now });
+  assert.ok((await run(fetcher)).snapshot);
+  const result = await run(async (resource, init) => {
+    const path = new URL(String(resource)).pathname;
+    if (path.endsWith("git/pullrequests")) return Response.json({}, { status: 503 });
+    if (path.endsWith("build/definitions")) return Response.json({}, { status: 403 });
+    return fetcher(resource, init);
+  });
+  assert.match(result.problem ?? "", /HTTP 403/u);
+  assert.equal(result.snapshot, undefined);
+  assert.equal(readCachedSnapshot(folder, prefs).snapshot, undefined);
+});
 
 test("scheduled refreshes honor the interval and negative Release probe cache; manual refresh ignores both", async (t) => {
   const folder = await folderFor(t);
