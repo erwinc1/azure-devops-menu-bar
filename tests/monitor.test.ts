@@ -208,13 +208,13 @@ test("scheduled refreshes honor the interval and negative Release probe cache; m
 });
 
 test("one- and five-minute background refreshes are due at their start-to-start threshold", async (t) => {
-  for (const minutes of [1, 5]) {
+  for (const minutes of ["1", "5"] as const) {
     const folder = await folderFor(t);
     const { calls, fetcher } = mockAzure();
-    const interval = minutes * 60_000;
+    const interval = Number(minutes) * 60_000;
     const run = (elapsed: number) => {
       let tick = 0;
-      return refresh(folder, { ...prefs, refreshMinutes: String(minutes) }, true, {
+      return refresh(folder, { ...prefs, refreshMinutes: minutes }, true, {
         fetch: fetcher,
         clock: () => now + elapsed + (tick++ ? 5_000 : 0),
       });

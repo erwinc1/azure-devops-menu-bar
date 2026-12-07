@@ -29,7 +29,7 @@ export const collection = (value: unknown[] = [], headers = {}) => json({ value 
 export function transport(handler: (url: URL, init?: RequestInit) => Response | Promise<Response>): typeof fetch {
   return (input, init) => Promise.resolve(handler(new URL(String(input)), init));
 }
-const server = { ...prefs, platform: "server", baseUrl: "https://devops.example.test:8443/tfs/" };
+const server: Prefs = { ...prefs, platform: "server", baseUrl: "https://devops.example.test:8443/tfs/" };
 function client(fetch: typeof globalThis.fetch, target = prefs) {
   const { pat, ...config } = configure(target);
   return new Azure(config, pat, { fetch });

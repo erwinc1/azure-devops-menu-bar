@@ -16,7 +16,12 @@ await mkdir(join(demo, "metadata"));
 await cp(join(root, "fixtures/demo.ts"), join(demo, "src/demo.ts"));
 const manifest = JSON.parse(await readFile(join(root, "package.json"), "utf8"));
 manifest.name += "-demo";
-manifest.preferences = [];
+const defaults = { organization: "example", project: "Atlas", pat: "synthetic-demo-no-network" };
+manifest.preferences = manifest.preferences.map((preference) => ({
+  ...preference,
+  required: false,
+  ...(preference.name in defaults ? { default: defaults[preference.name] } : {}),
+}));
 await writeFile(join(demo, "package.json"), JSON.stringify(manifest, null, 2));
 process.stdout.write(`Isolated demo and screenshot metadata: ${demo}\n`);
 const npm = process.platform === "win32" ? "npm.cmd" : "npm";
