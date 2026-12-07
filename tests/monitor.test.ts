@@ -52,6 +52,17 @@ async function folderFor(t: TestContext) {
   return folder;
 }
 
+function pauseFetch(fetcher: typeof fetch) {
+  const entered = Promise.withResolvers<void>();
+  const gate = Promise.withResolvers<void>();
+  const paused: typeof fetch = async (request, init) => {
+    entered.resolve();
+    await gate.promise;
+    return fetcher(request, init);
+  };
+  return { fetcher: paused, entered: entered.promise, release: gate.resolve };
+}
+
 test("initial sync records fingerprints but suppresses notifications", () => {
   const seen = new Set<string>();
   assert.deepEqual(
@@ -377,14 +388,26 @@ test("PR-only projects add group-assigned reviews but never pipelines or direct-
     }
     return fetcher(resource, init);
   };
-  assert.ok((await refresh(folder, prefs, false, { fetch: fetchExtra, clock: () => now })).snapshot);
+  assert.ok(
+    (await refresh(folder, prefs, false, { fetch: fetchExtra, clock: () => now, preferenceSource: "view" })).snapshot,
+  );
   const configured = { ...prefs, prOnlyProjects: "Extra Project, Missing Project" };
   assert.equal(readCachedSnapshot(folder, configured).snapshot, undefined);
-  const result = await refresh(folder, configured, false, {
+  const paused = pauseFetch(fetchExtra);
+  const opening = refresh(folder, prefs, false, {
+    fetch: paused.fetcher,
+    clock: () => now + 500,
+    preferenceSource: "menu",
+  });
+  await paused.entered;
+  const configuring = refresh(folder, configured, false, {
     fetch: fetchExtra,
     clock: () => now + 1_000,
     preferenceSource: "view",
   });
+  paused.release();
+  assert.equal((await opening).problem, undefined);
+  const result = await configuring;
   assert.equal(result.problem, undefined);
   assert.ok(result.snapshot);
   assert.deepEqual(
@@ -568,29 +591,40 @@ test("changed or rejected credentials never expose the prior credential's cached
   assert.deepEqual(published, [undefined, undefined]);
 });
 
-test("refresh lock prevents two commands from polling simultaneously", async (t) => {
+test("menu opens reuse the overlapping refresh instead of polling again or reporting a lock error", async (t) => {
   const folder = await folderFor(t);
-  const { fetcher } = mockAzure();
-  let release!: () => void;
-  let entered!: () => void;
-  const paused = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  const locked = new Promise<void>((resolve) => {
-    entered = resolve;
-  });
+  const { fetcher, state } = mockAzure();
+  const baseline = await refresh(folder, prefs, false, { fetch: fetcher, clock: () => now });
+  assert.ok(baseline.snapshot);
+  state.failed = true;
+  const paused = pauseFetch(fetcher);
+  let time = now + 500;
   const first = refresh(folder, prefs, false, {
-    fetch: async (request, init) => {
-      entered();
-      await paused;
-      return fetcher(request, init);
-    },
+    fetch: paused.fetcher,
+    clock: () => time,
+    preferenceSource: "view",
   });
-  await locked;
-  try {
-    assert.match((await refresh(folder, prefs, false, { fetch: fetcher })).problem ?? "", /Another command/u);
-  } finally {
-    release();
-    assert.ok((await first).snapshot);
-  }
+  await paused.entered;
+  time = now + 1_000;
+  const published: (Snapshot | undefined)[] = [];
+  const openMenu = () =>
+    refresh(folder, prefs, false, {
+      fetch: () => assert.fail("the menu should reuse the winning refresh"),
+      clock: () => time,
+      onCached: (snapshot) => published.push(snapshot),
+      preferenceSource: "menu",
+    });
+  const opening = [openMenu(), openMenu()];
+  time = now + 2_000;
+  paused.release();
+  const winner = await first;
+  assert.ok(winner.snapshot);
+  assert.deepEqual(
+    winner.events?.map(({ kind }) => kind),
+    ["failed"],
+  );
+  assert.deepEqual(published, [baseline.snapshot, baseline.snapshot]);
+  const committed = readCachedSnapshot(folder, prefs, "menu");
+  assert.equal(committed.snapshot?.updated, winner.snapshot.updated);
+  assert.deepEqual(await Promise.all(opening), [committed, committed]);
 });
