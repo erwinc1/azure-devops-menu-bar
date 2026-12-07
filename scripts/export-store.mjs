@@ -84,18 +84,7 @@ if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.m
     await symlink(join(root, "node_modules"), join(target, "node_modules"), "dir");
     await run("git", ["init", "--quiet"], target);
     await run("git", ["add", "."], target);
-    await run(
-      "git",
-      [
-        "commit",
-        "--quiet",
-        "-m",
-        "chore: prepare Raycast Store submission",
-        "-m",
-        "Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>",
-      ],
-      target,
-    );
+    await run("git", ["commit", "--quiet", "-m", "chore: prepare Raycast Store submission"], target);
     await run(join(root, "node_modules", ".bin", "ray"), ["publish"], target);
   }
 }

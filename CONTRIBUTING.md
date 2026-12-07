@@ -37,4 +37,4 @@ When other contributors change the Store extension, merge their changes back int
 
 ## Before opening a pull request
 
-Run `npm run format:check`, `npm run lint`, `npm run typecheck`, `npm test`, and `npm run build` before opening a PR. Update tests for API changes using documented, sanitized payloads, and include the scope/platform implications. Do not add mutation endpoints, background listeners, third-party telemetry, broad PAT scopes, or runtime helper binaries. Report security concerns privately using [SECURITY.md](SECURITY.md).
+Run `npm run format:check`, `npm run lint`, `npm run build`, `npm run typecheck`, and `npm test` before opening a PR. Build before type-checking a fresh checkout so Raycast generates the manifest-derived preference types. Update tests for API changes using documented, sanitized payloads, and include the scope/platform implications. Do not add mutation endpoints, background listeners, third-party telemetry, broad PAT scopes, or runtime helper binaries. Report security concerns privately using [SECURITY.md](SECURITY.md).
