@@ -55,6 +55,7 @@ test("manifest exposes the scheduled macOS menu and browse views without a separ
 test("Store metadata documents account access and gives setup examples without redundant required defaults", () => {
   assert.equal(manifest.version, undefined);
   assert.match(manifest.description, /account.*personal access token/iu);
+  assert.equal(manifest.description.match(/[.!?](?:\s|$)/gu)?.length, 1, "Store description must use one sentence");
   for (const preference of manifest.preferences) {
     assert.ok(!(preference.required && "default" in preference), preference.name);
     if (["textfield", "password"].includes(preference.type)) {
