@@ -1,5 +1,6 @@
 import { Action, ActionPanel, getPreferenceValues, Icon, List } from "@raycast/api";
 import { useEffect, useRef, useState } from "react";
+import { groupReviewsByRepository, matchesReviewVisibility } from "./azure/reviews.ts";
 import type { Prefs } from "./config.ts";
 import {
   ageFacet,
@@ -12,12 +13,14 @@ import {
   reviewLabel,
   useFilters,
   useMonitor,
+  useReviewVisibility,
   voteName,
 } from "./ui.tsx";
 
 export default function PullRequests() {
   const { filters, change, selected } = useFilters();
   const { snapshot, loading, run, problem } = useMonitor();
+  const { visibility, toggles } = useReviewVisibility(filters.draft, () => change("draft", ""));
   const [search, setSearch] = useState("");
   const defaultApplied = useRef(false);
   const reviews = snapshot?.reviews ?? [];
@@ -41,6 +44,7 @@ export default function PullRequests() {
   const rows = reviews.filter(
     (pr) =>
       (!filters.repo || pr.repository === filters.repo) &&
+      matchesReviewVisibility(pr, visibility) &&
       (!filters.draft || (pr.draft ? "Draft" : "Ready") === filters.draft) &&
       matchesAge(pr.date, filters.age) &&
       pr.assignments.some(
@@ -51,7 +55,16 @@ export default function PullRequests() {
       ) &&
       matchesSearch(search, pr.title, pr.repository, pr.source, pr.target, pr.author, reviewLabel(pr)),
   );
-  const core = <CoreActions run={() => void run()} project={snapshot?.projectUrl} reset={() => change("", "")} />;
+  const core = (
+    <>
+      <CoreActions run={() => void run()} project={snapshot?.projectUrl} reset={() => change("", "")} />
+      <ActionPanel.Submenu title="Filters" icon={Icon.Filter}>
+        {toggles.map(({ key, title, onAction }) => (
+          <Action key={key} title={title} onAction={onAction} />
+        ))}
+      </ActionPanel.Submenu>
+    </>
+  );
   return (
     <List
       isLoading={loading}
@@ -68,32 +81,42 @@ export default function PullRequests() {
       />
       {problem && (
         <List.Section title={problem}>
-          <List.Item title="Refresh Status" icon={Icon.ExclamationMark} actions={<ActionPanel>{core}</ActionPanel>} />
-        </List.Section>
-      )}
-      <List.Section title="Review Assignments" subtitle={`${rows.length} of ${reviews.length}`}>
-        {rows.map((pr) => (
           <List.Item
-            key={pr.key}
-            title={pr.title}
-            subtitle={pr.repository}
-            icon={Icon.Code}
-            accessories={[
-              {
-                text: reviewLabel(pr),
-                tooltip: pr.assignments.map((a) => `${a.name ?? a.kind}: ${voteName(a.vote)}`).join("; "),
-              },
-              { tag: pr.draft ? "Draft" : "Ready", tooltip: `${branchName(pr.source)} → ${branchName(pr.target)}` },
-            ]}
+            title="Refresh Status"
+            icon={Icon.ExclamationMark}
             actions={
               <ActionPanel>
-                <Action.OpenInBrowser title="Review in Azure DevOps" url={pr.url} />
                 {core}
+                <Action.CopyToClipboard title="Copy Refresh Error" content={problem} />
               </ActionPanel>
             }
           />
-        ))}
-      </List.Section>
+        </List.Section>
+      )}
+      {groupReviewsByRepository(rows).map((repository) => (
+        <List.Section key={repository.id} title={repository.name} subtitle={`${repository.reviews.length}`}>
+          {repository.reviews.map((pr) => (
+            <List.Item
+              key={pr.key}
+              title={pr.title}
+              icon={Icon.Code}
+              accessories={[
+                {
+                  text: reviewLabel(pr),
+                  tooltip: pr.assignments.map((a) => `${a.name ?? a.kind}: ${voteName(a.vote)}`).join("; "),
+                },
+                { tag: pr.draft ? "Draft" : "Ready", tooltip: `${branchName(pr.source)} → ${branchName(pr.target)}` },
+              ]}
+              actions={
+                <ActionPanel>
+                  <Action.OpenInBrowser title="Review in Azure DevOps" url={pr.url} />
+                  {core}
+                </ActionPanel>
+              }
+            />
+          ))}
+        </List.Section>
+      ))}
     </List>
   );
 }

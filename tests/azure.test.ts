@@ -3,7 +3,15 @@ import { test } from "node:test";
 import { z } from "zod";
 import { ApiError, Azure, mapBounded } from "../src/azure/http.ts";
 import { classicReleases, classify, pipelines, runRequests, type PipelineRow } from "../src/azure/pipelines.ts";
-import { currentUser, identityKeys, matchReviews, memberships, reviews } from "../src/azure/reviews.ts";
+import {
+  currentUser,
+  groupReviewsByRepository,
+  identityKeys,
+  matchesReviewVisibility,
+  matchReviews,
+  memberships,
+  reviews,
+} from "../src/azure/reviews.ts";
 import { configure, type Prefs } from "../src/config.ts";
 
 export const prefs: Prefs = {
@@ -82,6 +90,82 @@ test("version discovery is reused within a refresh", async () => {
   await api.get("build", "one", z.object({}));
   await api.get("build", "two", z.object({}));
   assert.deepEqual(seen, ["7.1", "7.0", "7.0"]);
+});
+
+test("HTTP 400 identifies the rejected request and surfaces Azure's structured error", async () => {
+  const api = client(
+    transport(() =>
+      json({ typeKey: "InvalidBuildQueryException", message: "Invalid status filter.\r\nUse a supported value." }, 400),
+    ),
+  );
+  await assert.rejects(
+    api.get("build", "build/builds", z.object({}), {
+      project: true,
+      query: { statusFilter: "inProgress,notStarted", continuationToken: "opaque-page-token" },
+    }),
+    (error: ApiError) => {
+      assert.equal(error.status, 400);
+      assert.match(error.message, /^build: Azure DevOps returned HTTP 400 for GET \/_apis\/build\/builds\?/u);
+      assert.match(error.message, /statusFilter=inProgress%2CnotStarted/u);
+      assert.match(error.message, /api-version=7\.1/u);
+      assert.match(error.message, /continuation page/u);
+      assert.match(error.message, /InvalidBuildQueryException.*Invalid status filter\. Use a supported value\./u);
+      assert.doesNotMatch(error.message, /opaque-page-token|Project%20Atlas/u);
+      return true;
+    },
+  );
+});
+
+test("HTTP 400 omits credential echoes and does not surface unstructured response bodies", async () => {
+  const basic = Buffer.from(`:${prefs.pat}`).toString("base64");
+  const bare = Buffer.from(prefs.pat).toString("base64");
+  const continuationToken = "opaque&page";
+  for (const response of [
+    ...[prefs.pat, basic, bare, encodeURIComponent(continuationToken)].map((echo) =>
+      json({ typeKey: "BadRequest", message: `Rejected value: ${echo}` }, 400),
+    ),
+    new Response(`<html>${prefs.pat}</html>`, { status: 400 }),
+  ]) {
+    await assert.rejects(
+      client(transport(() => response)).get("build", "build/definitions", z.object({}), {
+        query: { continuationToken },
+      }),
+      (error: ApiError) => {
+        assert.match(error.message, /GET \/_apis\/build\/definitions\?api-version=7\.1/u);
+        assert.ok(
+          !error.message.includes(prefs.pat) && !error.message.includes(basic) && !error.message.includes(bare),
+        );
+        assert.doesNotMatch(error.message, /<html>|Rejected value:|opaque(?:&|%26)page/u);
+        return true;
+      },
+    );
+  }
+});
+
+test("HTTP 400 bounds the displayed Azure message", async () => {
+  const api = client(transport(() => json({ message: "x".repeat(500) }, 400)));
+  await assert.rejects(api.get("build", "build/definitions", z.object({})), /7\.1\. x{400}\.\.\.$/u);
+});
+
+test("response shape errors identify the request and field types without exposing values", async () => {
+  const row = { status: "private-invalid-value" };
+  for (const [payload, location] of [
+    [{ value: [row] }, /value\[0\]\.status/u],
+    [[row], /\[0\]\.status/u],
+  ] as const) {
+    const api = client(transport(() => json(payload)));
+    await assert.rejects(
+      api.list("build", "build/builds", z.object({ status: z.number() }), { query: { statusFilter: "completed" } }),
+      (error: ApiError) => {
+        assert.match(error.message, /unexpected response shape \(HTTP 200\) for GET \/_apis\/build\/builds\?/u);
+        assert.match(error.message, /statusFilter=completed&api-version=7\.1/u);
+        assert.match(error.message, location);
+        assert.match(error.message, /expected number, received string/u);
+        assert.doesNotMatch(error.message, /private-invalid-value/u);
+        return true;
+      },
+    );
+  }
 });
 
 test("transport is GET-only, refuses redirects, and redacts PATs from server and network errors", async () => {
@@ -224,10 +308,32 @@ const candidate = {
   status: "active",
 };
 
+const viewer = { user: { id: guid }, groups: [{ id: group2, subjectDescriptor: "vssgp.Group" }] };
+
+test("drafts and personal approvals are hidden by default and can be included independently", () => {
+  const reviews = matchReviews(
+    [
+      { ...candidate, reviewers: [{ id: guid }] },
+      { ...candidate, pullRequestId: 32, isDraft: true, reviewers: [{ id: guid }] },
+      { ...candidate, pullRequestId: 33, reviewers: [{ id: guid, vote: 5 }] },
+      { ...candidate, pullRequestId: 34, isDraft: true, reviewers: [{ id: guid, vote: 10 }] },
+      { ...candidate, pullRequestId: 35, reviewers: [{ id: group2, vote: 10 }] },
+    ],
+    viewer,
+    configure(prefs).projectRoot,
+  );
+  const ids = (visibility?: Parameters<typeof matchesReviewVisibility>[1]) =>
+    reviews.filter((pr) => matchesReviewVisibility(pr, visibility)).map((pr) => Number(pr.key.split(":")[1]));
+  assert.deepEqual(ids(), [31, 35]);
+  assert.deepEqual(ids({ includeDrafts: true }), [31, 32, 35]);
+  assert.deepEqual(ids({ includeApproved: true }), [31, 33, 35]);
+  assert.deepEqual(ids({ includeDrafts: true, includeApproved: true }), [31, 32, 33, 34, 35]);
+});
+
 test("direct/group required and optional assignments, votes, deduplication, and author-only exclusion", () => {
   const result = matchReviews(
     [
-      { ...candidate, reviewers: [{ id: guid, isRequired: true, vote: 10 }] },
+      { ...candidate, reviewers: [{ id: guid, isRequired: true, vote: 0 }] },
       { ...candidate, reviewers: [{ descriptor: "vssgp.Group", isRequired: false, vote: -5 }] },
       { ...candidate, pullRequestId: 32, createdBy: { id: guid }, reviewers: [] },
       {
@@ -240,6 +346,17 @@ test("direct/group required and optional assignments, votes, deduplication, and 
         ],
       },
       { ...candidate, pullRequestId: 34, status: "completed", reviewers: [{ id: guid }] },
+      ...[5, 10].flatMap((vote) => [
+        { ...candidate, pullRequestId: 40 + vote, reviewers: [{ id: guid, vote }] },
+        {
+          ...candidate,
+          pullRequestId: 40 + vote,
+          reviewers: [
+            { id: guid, vote: 0 },
+            { id: group2, vote: 0 },
+          ],
+        },
+      ]),
     ],
     {
       user: { id: guid },
@@ -247,11 +364,25 @@ test("direct/group required and optional assignments, votes, deduplication, and 
     },
     configure(prefs).projectRoot,
   );
-  assert.equal(result.length, 2);
+  assert.equal(result.length, 4);
+  assert.equal(result.filter((pr) => matchesReviewVisibility(pr)).length, 2);
+  assert.deepEqual(
+    result.slice(2).map((pr) => pr.assignments.map((assignment) => [assignment.kind, assignment.vote])),
+    [
+      [
+        ["direct", 5],
+        ["group", 0],
+      ],
+      [
+        ["direct", 10],
+        ["group", 0],
+      ],
+    ],
+  );
   assert.deepEqual(
     result[0].assignments.map((a) => [a.kind, a.required, a.vote]),
     [
-      ["direct", true, 10],
+      ["direct", true, 0],
       ["group", false, -5],
     ],
   );
@@ -264,6 +395,40 @@ test("direct/group required and optional assignments, votes, deduplication, and 
     ],
   );
   assert.match(result[0].url, /\/_git\/[^/]+\/pullrequest\/31$/u);
+});
+
+test("group approval is not mistaken for the user's PR vote", () => {
+  const result = matchReviews(
+    [{ ...candidate, reviewers: [{ id: group2, vote: 10 }] }],
+    viewer,
+    configure(prefs).projectRoot,
+  );
+  assert.equal(result.length, 1);
+});
+
+test("PR groups use repository IDs and preserve review order within each repository", () => {
+  const items = matchReviews(
+    [
+      { ...candidate, repository: { id: group1, name: "Zulu" }, reviewers: [{ id: guid }] },
+      { ...candidate, pullRequestId: 32, repository: { id: group2, name: "Atlas" }, reviewers: [{ id: guid }] },
+      {
+        ...candidate,
+        pullRequestId: 33,
+        repository: { id: group1.toUpperCase(), name: "Zulu" },
+        creationDate: "2026-12-07T11:30:00Z",
+        reviewers: [{ id: guid }],
+      },
+    ],
+    viewer,
+    configure(prefs).projectRoot,
+  );
+  assert.deepEqual(
+    groupReviewsByRepository(items).map((group) => [group.name, group.reviews.map((pr) => pr.key)]),
+    [
+      ["Atlas", [`${group2}:32`]],
+      ["Zulu", [`${group1}:33`, `${group1}:31`]],
+    ],
+  );
 });
 
 test("PRs prefer the project reviewer query, then project candidates or bounded Server repository reads", async () => {
@@ -302,7 +467,7 @@ test("manual tasks require a current in-progress attempt and resource authorizat
     state: "Running",
     url: "https://example.test",
   };
-  const requests = runRequests(
+  const { rows: requests } = runRequests(
     row,
     [
       { id: "old", identifier: "Task1", state: "inProgress", attempt: 1, task: { name: "ManualValidation" } },
@@ -319,38 +484,119 @@ test("manual tasks require a current in-progress attempt and resource authorizat
   assert.equal(requests[0].url, row.url);
 });
 
-test("project pipeline inventory retains never-run definitions, pending approvals and build results", async () => {
+test("project pipeline inventory retains paginated definitions, pending approvals and build results", async () => {
+  const definitionOrders: (string | null)[] = [];
+  const approvalId = (index: number) => `2fefc2ed-4718-4446-9e98-${String(index).padStart(12, "0")}`;
+  const checkpoint = (index: number, state = "inProgress") => ({
+    id: approvalId(index),
+    type: "Checkpoint.Approval",
+    state,
+  });
   const api = client(
     transport((url) => {
-      if (url.pathname.endsWith("build/definitions"))
-        return collection([
-          { id: 2, name: "CI" },
-          { id: 3, name: "New Pipeline" },
-        ]);
+      if (url.pathname.endsWith("build/definitions")) {
+        const order = url.searchParams.get("queryOrder");
+        definitionOrders.push(order);
+        if (!url.searchParams.has("continuationToken"))
+          return collection([{ id: 2, name: "CI" }], { "x-ms-continuationtoken": "2026-12-07T12:00:00Z" });
+        if (!order)
+          return json(
+            {
+              typeKey: "InvalidDefinitionQueryException",
+              message: "Continuation token timestamp without query order is ambiguous.",
+            },
+            400,
+          );
+        return collection([{ id: 3, name: "New Pipeline" }]);
+      }
       if (url.pathname.endsWith("build/builds"))
         return collection(
           url.searchParams.get("statusFilter") === "completed"
             ? [{ id: 42, definition: { id: 2, name: "CI" }, status: "completed", result: "failed" }]
-            : [],
+            : [
+                { id: 90, definition: { id: 5, name: "Deploy" }, status: "inProgress" },
+                { id: 91, definition: { id: 6, name: "Verify" }, status: "inProgress" },
+              ],
         );
-      if (url.pathname.endsWith("pipelines/approvals"))
+      if (url.pathname.endsWith("/90/timeline"))
+        return json({
+          records: [
+            checkpoint(1),
+            checkpoint(3),
+            checkpoint(4),
+            checkpoint(5),
+            checkpoint(9),
+            checkpoint(10, "completed"),
+          ],
+        });
+      if (url.pathname.endsWith("/91/timeline"))
+        return json({ records: [checkpoint(2), checkpoint(6), checkpoint(7), checkpoint(8)] });
+      if (url.pathname.endsWith("pipelines/approvals")) {
+        assert.deepEqual(
+          url.searchParams.get("approvalIds")?.split(",").sort(),
+          Array.from({ length: 9 }, (_, index) => approvalId(index + 1)),
+        );
+        assert.equal(url.searchParams.get("$expand"), "steps");
+        const direct = { status: "pending", assignedApprover: { id: guid } };
+        const group = { status: "pending", assignedApprover: { descriptor: "vssgp.Group" } };
         return collection([
-          { id: guid, status: "pending" },
-          { id: group1, status: "approved" },
+          { id: approvalId(1).toUpperCase(), status: "pending", steps: [direct] },
+          { id: approvalId(2), status: "pending", steps: [group] },
+          { id: approvalId(3), status: "pending", blockedApprovers: [{ id: guid }], steps: [group] },
+          { id: approvalId(4), status: "pending", steps: [{ ...direct, assignedApprover: { id: group1 } }] },
+          {
+            id: approvalId(5),
+            status: "pending",
+            steps: [group, { status: "approved", actualApprover: { id: guid } }],
+          },
+          {
+            id: approvalId(6),
+            status: "pending",
+            steps: [group, { status: "approved", actualApprover: { id: group1 } }],
+          },
+          { id: approvalId(7), status: "pending", steps: [{ ...direct, status: "uninitiated" }] },
+          { id: approvalId(8), status: "approved", steps: [group] },
+          { id: approvalId(9), status: "pending" },
+          { id: approvalId(10), status: "pending", steps: [direct] },
         ]);
+      }
       return json({}, 403);
     }),
   );
-  const result = await pipelines(api, now, false);
+  const result = await pipelines(api, now, false, viewer);
+  assert.deepEqual(definitionOrders, ["lastModifiedDescending", "lastModifiedDescending"]);
   assert.equal(result.approvals, "available");
   assert.equal(result.release, "unavailable");
   assert.equal(result.environments, "unavailable");
   assert.equal(result.rows.find((r) => r.key === "definition:3")?.state, "Not Run");
   assert.equal(result.rows.find((r) => r.key === "definition:2")?.state, "Failed");
-  assert.equal(result.rows.filter((r) => r.event === "approval").length, 1);
+  assert.deepEqual(
+    result.rows
+      .filter((r) => r.event === "approval")
+      .sort((a, b) => a.key.localeCompare(b.key))
+      .map((r) => [r.key, r.title, r.url]),
+    [
+      [
+        `approval:${approvalId(1)}`,
+        "Deploy #90",
+        `${configure(prefs).projectRoot}/_build/results?buildId=90&view=results`,
+      ],
+      [
+        `approval:${approvalId(2)}`,
+        "Verify #91",
+        `${configure(prefs).projectRoot}/_build/results?buildId=91&view=results`,
+      ],
+      [
+        `approval:${approvalId(6)}`,
+        "Verify #91",
+        `${configure(prefs).projectRoot}/_build/results?buildId=91&view=results`,
+      ],
+    ],
+  );
+  assert.ok(result.notes.some((note) => note.includes("could not be verified")));
 });
 
-test("a live run's nested timeline can surface an actionable request", async () => {
+test("a live run's nested timeline can surface an actionable request with null identifiers", async () => {
   const api = client(
     transport((url) => {
       if (url.pathname.endsWith("build/definitions")) return collection([{ id: 5, name: "CI" }]);
@@ -359,14 +605,18 @@ test("a live run's nested timeline can surface an actionable request", async () 
         return collection(url.searchParams.get("statusFilter") === "completed" ? [] : [live]);
       }
       if (url.pathname.endsWith("/timeline"))
-        return json({ records: [{ id: "job", details: { id: "child" }, state: "inProgress" }] });
+        return json({ records: [{ id: "job", identifier: null, details: { id: "child" }, state: "inProgress" }] });
       if (url.pathname.endsWith("/timeline/child"))
-        return json({ records: [{ id: "validation", task: { name: "ManualValidation" }, state: "inProgress" }] });
+        return json({
+          records: [{ id: "validation", identifier: null, refName: "ManualValidation", state: "inProgress" }],
+        });
       return collection();
     }),
   );
-  const data = await pipelines(api, now, false);
-  assert.equal(data.rows.find((row) => row.check === "Manual Validation")?.state, "Intervention Requested");
+  const data = await pipelines(api, now, false, viewer);
+  const request = data.rows.find((row) => row.check === "Manual Validation");
+  assert.equal(request?.state, "Intervention Requested");
+  assert.equal(request.key, "build:42:validation:validation:1");
 });
 
 test("classic release access is probed, read-only, and detects pending approvals and interventions", async () => {
@@ -385,18 +635,45 @@ test("classic release access is probed, read-only, and detects pending approvals
             environments: [{ id: 3, name: "Prod", status: "inProgress" }],
           },
         ]);
-      if (url.pathname.endsWith("approvals"))
-        return collection([{ id: 4, status: "pending", release: { id: 2, name: "Release 2" } }]);
+      if (url.pathname.endsWith("approvals")) {
+        if (url.searchParams.get("includeMyGroupApprovals") !== "false")
+          return json(
+            { typeKey: "InvalidRequestException", message: "VS4029130: Invalid parameter combination." },
+            400,
+          );
+        assert.equal(url.searchParams.has("assignedToFilter"), false);
+        const stageApproval = {
+          release: { id: 2, name: "Release 2" },
+          releaseEnvironment: { id: 3, name: "Prod" },
+          approvalType: "preDeploy",
+          attempt: 1,
+        };
+        if (url.searchParams.get("statusFilter") === "approved") {
+          assert.equal(url.searchParams.get("releaseIdsFilter"), "2");
+          return collection([{ ...stageApproval, id: 4, status: "approved", approvedBy: { id: guid } }]);
+        }
+        assert.equal(url.searchParams.get("statusFilter"), "pending");
+        assert.equal(url.searchParams.has("releaseIdsFilter"), false);
+        return collection([
+          { ...stageApproval, id: 5, status: "pending", approver: { id: group2 } },
+          { ...stageApproval, id: 6, attempt: 2, status: "pending", approver: { id: group2 } },
+          { ...stageApproval, id: 7, approvalType: "postDeploy", status: "pending", approver: { id: guid } },
+          { ...stageApproval, id: 8, attempt: 2, status: "pending", approver: { id: group1 } },
+        ]);
+      }
       return collection([{ id: 5, status: "pending", name: "Confirm migration" }]);
     }),
   );
-  const data = await classicReleases(api, now, false);
+  const data = await classicReleases(api, now, false, viewer);
   assert.equal(data.available, true);
   assert.ok(data.rows.some((r) => r.state === "Intervention Requested"));
-  assert.ok(data.rows.some((r) => r.state === "Approval Requested"));
+  assert.deepEqual(
+    data.rows.filter((r) => r.state === "Approval Requested").map((r) => r.key),
+    ["classic-approval:6", "classic-approval:7"],
+  );
   let probes = 0;
   const denied = client(transport(() => (probes++, json({}, 403))));
-  assert.deepEqual(await classicReleases(denied, now, false), { available: false, rows: [] });
-  assert.deepEqual(await classicReleases(denied, now, true), { available: false, rows: [] });
+  assert.deepEqual(await classicReleases(denied, now, false, viewer), { available: false, rows: [] });
+  assert.deepEqual(await classicReleases(denied, now, true, viewer), { available: false, rows: [] });
   assert.equal(probes, 1);
 });

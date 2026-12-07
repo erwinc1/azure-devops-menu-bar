@@ -1,16 +1,27 @@
 import { createHmac, randomBytes } from "node:crypto";
-import { closeSync, mkdirSync, openSync } from "node:fs";
+import { closeSync, mkdirSync, openSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { Azure, ApiError } from "./azure/http.ts";
-import { currentUser, memberships, normalizeId, reviews, type Memberships, type Review } from "./azure/reviews.ts";
+import {
+  currentUser,
+  memberships,
+  needsReview,
+  normalizeId,
+  reviews,
+  type Memberships,
+  type Review,
+} from "./azure/reviews.ts";
 import { pipelines, requestSignature, type PipelineData } from "./azure/pipelines.ts";
 import { configure, digest, type EventKind, type Prefs, UserError } from "./config.ts";
+
+const approvalQueueVersion = 2;
 
 export interface Snapshot extends PipelineData {
   updated: number;
   reviews: Review[];
   projectUrl: string;
+  approvalQueueVersion?: number;
 }
 
 interface Event {
@@ -28,7 +39,7 @@ export interface Result {
 
 export function eventsIn(snapshot: Snapshot): Event[] {
   return [
-    ...snapshot.reviews.flatMap((pr) =>
+    ...snapshot.reviews.filter(needsReview).flatMap((pr) =>
       pr.assignments.map((a) => ({
         kind: a.kind,
         fingerprint: digest(JSON.stringify([a.kind, pr.key, a.key])),
@@ -72,6 +83,8 @@ export function transitions(
 interface Stored {
   snapshot: Snapshot;
   releaseProbe: number;
+  includesApprovedReviews?: true;
+  refreshStarted?: number;
 }
 
 interface GroupCache {
@@ -79,14 +92,19 @@ interface GroupCache {
   value: Memberships;
 }
 
+const storeFile = "monitor-v1.sqlite";
+
 export class Store {
   readonly #db: DatabaseSync;
 
-  constructor(folder: string) {
-    mkdirSync(folder, { recursive: true, mode: 0o700 });
-    const path = join(folder, "monitor-v1.sqlite");
-    closeSync(openSync(path, "a", 0o600));
-    this.#db = new DatabaseSync(path);
+  constructor(folder: string, { readOnly = false } = {}) {
+    const path = join(folder, storeFile);
+    if (!readOnly) {
+      mkdirSync(folder, { recursive: true, mode: 0o700 });
+      closeSync(openSync(path, "a", 0o600));
+    }
+    this.#db = new DatabaseSync(path, { readOnly });
+    if (readOnly) return;
     try {
       this.#db.exec(`
         PRAGMA busy_timeout=0;
@@ -139,8 +157,10 @@ export class Store {
   }
 
   cached(tag: string) {
-    const binding = this.#db.prepare("SELECT scope FROM auth WHERE tag = ?").get(tag);
-    return typeof binding?.scope === "string" ? this.snapshot(binding.scope) : undefined;
+    const row = this.#db
+      .prepare("SELECT snapshots.data FROM auth JOIN snapshots ON snapshots.scope = auth.scope WHERE auth.tag = ?")
+      .get(tag);
+    return typeof row?.data === "string" ? (JSON.parse(row.data) as Stored) : undefined;
   }
 
   snapshot(scope: string) {
@@ -168,11 +188,40 @@ export class Store {
 const busy = (error: unknown) =>
   error instanceof Error && "errcode" in error && (error.errcode === 5 || error.errcode === 6);
 
+function visibleSnapshot(snapshot: Snapshot | undefined) {
+  if (!snapshot || snapshot.approvalQueueVersion === approvalQueueVersion) return snapshot;
+  return {
+    ...snapshot,
+    reviews: snapshot.reviews.filter(needsReview),
+    rows: snapshot.rows.filter((row) => row.state !== "Approval Requested"),
+  };
+}
+
+export function readCachedSnapshot(folder: string, prefs: Prefs): Result {
+  let store: Store | undefined;
+  try {
+    const { pat, scope } = configure(prefs);
+    if (!statSync(join(folder, storeFile), { throwIfNoEntry: false })) return {};
+    store = new Store(folder, { readOnly: true });
+    const tag = store.authTag(scope, pat, false);
+    return { snapshot: visibleSnapshot(tag ? store.cached(tag)?.snapshot : undefined) };
+  } catch (error) {
+    return { problem: error instanceof UserError ? error.message : "Local monitor state could not be read." };
+  } finally {
+    store?.close();
+  }
+}
+
 export async function refresh(
   folder: string,
   prefs: Prefs,
   scheduled: boolean,
-  options: { fetch?: typeof fetch; clock?: () => number } = {},
+  options: {
+    fetch?: typeof fetch;
+    clock?: () => number;
+    onCached?: (snapshot: Snapshot | undefined) => void;
+    respectInterval?: boolean;
+  } = {},
 ): Promise<Result> {
   let store: Store | undefined;
   let transaction = false;
@@ -188,7 +237,7 @@ export async function refresh(
       if (!busy(error)) throw error;
       const tag = store.authTag(config.scope, pat, false);
       return {
-        snapshot: tag ? store.cached(tag)?.snapshot : undefined,
+        snapshot: visibleSnapshot(tag ? store.cached(tag)?.snapshot : undefined),
         problem: "Another command is refreshing. Try again shortly.",
       };
     }
@@ -196,17 +245,25 @@ export async function refresh(
     tag = store.authTag(config.scope, pat);
     if (!tag) throw new UserError("Could not establish the local credential binding.");
     const cached = store.cached(tag);
-    fallback = cached?.snapshot;
+    fallback = visibleSnapshot(cached?.snapshot);
     const start = clock();
-    const elapsed = start - (cached?.snapshot.updated ?? 0);
-    if (scheduled && cached && elapsed >= 0 && elapsed < config.refreshMs) return { snapshot: cached.snapshot };
+    const elapsed = start - (cached?.refreshStarted ?? cached?.snapshot.updated ?? 0);
+    if (
+      (scheduled || options.respectInterval) &&
+      cached?.includesApprovedReviews &&
+      cached.snapshot.approvalQueueVersion === approvalQueueVersion &&
+      elapsed >= 0 &&
+      elapsed < config.refreshMs
+    )
+      return { snapshot: cached.snapshot };
+    options.onCached?.(fallback);
     store.startRefresh();
     const api = new Azure(config, pat, options);
     const authenticated = await currentUser(api);
     const userKey = digest(JSON.stringify([config.platform, config.hosts.core, normalizeId(authenticated.id)]));
     const scope = digest(JSON.stringify([config.scope, userKey]));
     const prior = store.snapshot(scope);
-    fallback = cached ? prior?.snapshot : undefined;
+    fallback = cached ? visibleSnapshot(prior?.snapshot) : undefined;
     const cachedGroups = store.groups(userKey);
     let groupData: Memberships;
     if (cachedGroups && cached && cachedGroups.expires > start && cachedGroups.expires - start <= 30 * 60_000) {
@@ -220,12 +277,13 @@ export async function refresh(
     const skipRelease = Boolean(
       scheduled && cached && prior?.snapshot.release === "unavailable" && sinceProbe >= 0 && sinceProbe < 86_400_000,
     );
-    const pipelineData = await pipelines(api, start, skipRelease);
+    const pipelineData = await pipelines(api, start, skipRelease, groupData);
     const snapshot: Snapshot = {
       ...pipelineData,
       updated: clock(),
       reviews: reviewData,
       projectUrl: config.projectRoot,
+      approvalQueueVersion,
     };
     const connectionUnchanged = cached !== undefined;
     const events = transitions(
@@ -234,12 +292,17 @@ export async function refresh(
       (fingerprint) => store!.remember(scope, fingerprint),
       config.notifications,
     );
-    store.save(scope, tag, { snapshot, releaseProbe: skipRelease ? (prior?.releaseProbe ?? start) : start });
+    store.save(scope, tag, {
+      snapshot,
+      releaseProbe: skipRelease ? (prior?.releaseProbe ?? start) : start,
+      includesApprovedReviews: true,
+      refreshStarted: start,
+    });
     store.finish(true);
     transaction = false;
     return { snapshot, events };
   } catch (error) {
-    if (busy(error)) return { problem: "Another command is refreshing. Try again shortly." };
+    if (busy(error)) return { snapshot: fallback, problem: "Another command is refreshing. Try again shortly." };
     if (error instanceof ApiError && [401, 403].includes(error.status)) {
       fallback = undefined;
       // Revoke cache access without committing other partial refresh writes.

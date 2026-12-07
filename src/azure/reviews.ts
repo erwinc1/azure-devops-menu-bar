@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { segment, UserError } from "../config.ts";
-import { ApiError, Azure, mapBounded, unavailable } from "./http.ts";
+import { ApiError, Azure, chunks, mapBounded, unavailable } from "./http.ts";
 
 const legacy = z.object({ identityType: z.string(), identifier: z.string() });
 const descriptor = z.union([z.string(), legacy]);
@@ -55,9 +55,6 @@ export async function currentUser(api: Azure) {
   }
   return user;
 }
-
-const chunks = <T>(items: T[], size: number) =>
-  Array.from({ length: Math.ceil(items.length / size) }, (_, index) => items.slice(index * size, (index + 1) * size));
 
 export async function memberships(api: Azure, authenticated: Identity) {
   const resolve = (key: string, values: string[], direct = false) =>
@@ -202,6 +199,29 @@ export interface Review {
   url: string;
 }
 
+export interface ReviewVisibility {
+  includeDrafts?: boolean;
+  includeApproved?: boolean;
+}
+
+export function groupReviewsByRepository(reviews: readonly Review[]) {
+  const repositories = new Map<string, { id: string; name: string; reviews: Review[] }>();
+  for (const pr of reviews) {
+    const id = normalizeId(pr.repositoryId);
+    const group = repositories.get(id);
+    if (group) group.reviews.push(pr);
+    else repositories.set(id, { id, name: pr.repository, reviews: [pr] });
+  }
+  return [...repositories.values()].sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
+}
+
+const personallyApproved = (assignment: Assignment) => assignment.kind === "direct" && assignment.vote >= 5;
+export const needsReview = (pr: Review) => !pr.assignments.some(personallyApproved);
+
+export function matchesReviewVisibility(pr: Review, { includeDrafts, includeApproved }: ReviewVisibility = {}) {
+  return (includeDrafts || !pr.draft) && (includeApproved || needsReview(pr));
+}
+
 export function matchReviews(candidates: z.infer<typeof pullRequest>[], membership: Memberships, projectRoot: string) {
   const userKeys = new Set(identityKeys(membership.user));
   const groups = new Map(membership.groups.flatMap((group) => identityKeys(group).map((key) => [key, group] as const)));
@@ -234,9 +254,13 @@ export function matchReviews(candidates: z.infer<typeof pullRequest>[], membersh
     if (!assignments.length) continue;
     const key = `${normalizeId(pr.repository.id)}:${pr.pullRequestId}`;
     const previous = output.get(key);
-    const unique = new Map(
-      [...(previous?.assignments ?? []), ...assignments].map((entry) => [`${entry.kind}:${entry.key}`, entry]),
-    );
+    const unique = new Map<string, Assignment>();
+    for (const entry of [...(previous?.assignments ?? []), ...assignments]) {
+      const assignmentKey = `${entry.kind}:${entry.key}`;
+      const existing = unique.get(assignmentKey);
+      // The reviewer-specific and project queries can return different votes for the same PR.
+      if (!existing || !personallyApproved(existing) || personallyApproved(entry)) unique.set(assignmentKey, entry);
+    }
     output.set(key, {
       key,
       title: `#${pr.pullRequestId} ${pr.title}`,

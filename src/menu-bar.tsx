@@ -1,4 +1,5 @@
 import {
+  Clipboard,
   environment,
   Icon,
   launchCommand,
@@ -8,24 +9,33 @@ import {
   openExtensionPreferences,
 } from "@raycast/api";
 import { actionStates } from "./azure/pipelines.ts";
-import { reviewLabel, statusIcon, useMonitor } from "./ui.tsx";
+import { groupReviewsByRepository, matchesReviewVisibility } from "./azure/reviews.ts";
+import { reviewLabel, statusIcon, useReviewVisibility, useMonitor } from "./ui.tsx";
 
 export default function MenuBar() {
-  const { snapshot, loading, problem, run } = useMonitor(environment.launchType === LaunchType.Background);
+  const background = environment.launchType === LaunchType.Background;
+  const { snapshot, loading, manualLoading, problem, run } = useMonitor(background ? "background" : "menu");
+  const { visibility, toggles } = useReviewVisibility();
   const requests = snapshot?.rows.filter((row) => actionStates.has(row.state) && row.kind !== "Pipeline") ?? [];
-  const reviewCount = snapshot?.reviews.length ?? 0;
-  const pipelineSummary = snapshot?.rows.filter((row) => row.kind === "Pipeline" && row.state !== "Not Run") ?? [];
-  const failures = pipelineSummary.filter((row) => ["Failed", "Partially Succeeded"].includes(row.state)).length;
-  const badge = snapshot ? `ADO ${reviewCount}·${requests.length}·${failures}` : "ADO";
+  const reviews = snapshot?.reviews.filter((pr) => matchesReviewVisibility(pr, visibility)) ?? [];
+  const reviewCount = reviews.length;
+  const badge = snapshot ? `${reviewCount}·${requests.length}` : "-·-";
   return (
     <MenuBarExtra
-      icon={Icon.Code}
       title={badge}
-      isLoading={loading}
-      tooltip="Azure DevOps: reviews · actionable requests · latest failed pipelines"
+      isLoading={loading && (background || manualLoading || !snapshot)}
+      tooltip="Azure DevOps: visible pull requests · pipeline approvals and requests"
     >
       <MenuBarExtra.Section title={snapshot ? `Synced ${new Date(snapshot.updated).toLocaleString()}` : "Azure DevOps"}>
+        {!snapshot && loading && <MenuBarExtra.Item icon={Icon.Clock} title="Loading Azure DevOps..." />}
         {problem && <MenuBarExtra.Item icon={Icon.ExclamationMark} title={problem} />}
+        {problem && (
+          <MenuBarExtra.Item
+            icon={Icon.Clipboard}
+            title="Copy Refresh Error"
+            onAction={() => Clipboard.copy(problem)}
+          />
+        )}
         <MenuBarExtra.Item icon={Icon.ArrowClockwise} title="Refresh Now" onAction={() => void run()} />
         <MenuBarExtra.Item
           icon={Icon.Code}
@@ -37,38 +47,41 @@ export default function MenuBar() {
           title="Browse Pipelines"
           onAction={() => launchCommand({ name: "pipelines", type: LaunchType.UserInitiated })}
         />
+        <MenuBarExtra.Submenu title="Filters" icon={Icon.Filter}>
+          {toggles.map(({ key, title, onAction }) => (
+            <MenuBarExtra.Item key={key} title={title} onAction={onAction} />
+          ))}
+        </MenuBarExtra.Submenu>
       </MenuBarExtra.Section>
-      <MenuBarExtra.Section title={`Actionable Requests (${requests.length})`}>
-        {requests.slice(0, 10).map((row) => (
-          <MenuBarExtra.Item
-            key={row.key}
-            title={`${row.title} — ${row.state}`}
-            subtitle={row.check}
-            icon={statusIcon(row)}
-            onAction={() => open(row.url)}
-          />
-        ))}
-      </MenuBarExtra.Section>
-      <MenuBarExtra.Section title={`Pull Requests (${reviewCount})`}>
-        {snapshot?.reviews.slice(0, 8).map((pr) => (
-          <MenuBarExtra.Item
-            key={pr.key}
-            title={`${pr.title} — ${pr.repository}`}
-            subtitle={reviewLabel(pr)}
-            onAction={() => open(pr.url)}
-          />
-        ))}
-      </MenuBarExtra.Section>
-      <MenuBarExtra.Section title="Recent Pipeline States">
-        {pipelineSummary.slice(0, 8).map((row) => (
-          <MenuBarExtra.Item
-            key={row.key}
-            title={`${row.title} — ${row.state}`}
-            icon={statusIcon(row)}
-            onAction={() => open(row.url)}
-          />
-        ))}
-      </MenuBarExtra.Section>
+      {snapshot && (
+        <>
+          <MenuBarExtra.Section title={`Pipeline Approvals & Requests (${requests.length})`}>
+            {requests.map((row) => (
+              <MenuBarExtra.Item
+                key={row.key}
+                title={`${row.title} — ${row.state}`}
+                subtitle={row.check}
+                icon={statusIcon(row)}
+                onAction={() => open(row.url)}
+              />
+            ))}
+          </MenuBarExtra.Section>
+          <MenuBarExtra.Section title={`Pull Requests (${reviewCount})`}>
+            {groupReviewsByRepository(reviews).map((repository) => (
+              <MenuBarExtra.Submenu key={repository.id} title={`${repository.name} (${repository.reviews.length})`}>
+                {repository.reviews.map((pr) => (
+                  <MenuBarExtra.Item
+                    key={pr.key}
+                    title={pr.title}
+                    subtitle={pr.draft ? `Draft · ${reviewLabel(pr)}` : reviewLabel(pr)}
+                    onAction={() => open(pr.url)}
+                  />
+                ))}
+              </MenuBarExtra.Submenu>
+            ))}
+          </MenuBarExtra.Section>
+        </>
+      )}
       <MenuBarExtra.Section title="Settings and Capabilities">
         {snapshot?.notes.map((note) => (
           <MenuBarExtra.Item key={note} title={note} />

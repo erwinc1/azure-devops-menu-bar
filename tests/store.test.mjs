@@ -42,6 +42,12 @@ test("manifest exposes exactly the three requested macOS commands and a password
     manifest.commands.map((command) => command.name),
     ["menu-bar", "pull-requests", "pipelines"],
   );
-  assert.equal(manifest.commands[0].interval, "10m");
+  assert.equal(manifest.commands[0].interval, "1m");
+  const refresh = manifest.preferences.find((pref) => pref.name === "refreshMinutes");
+  assert.equal(refresh.default, "10");
+  assert.deepEqual(
+    refresh.data.map(({ value }) => value),
+    ["1", "5", "10", "20", "30", "60"],
+  );
   assert.equal(manifest.preferences.find((pref) => pref.name === "pat").type, "password");
 });

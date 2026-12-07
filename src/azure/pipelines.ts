@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { type EventKind, digest, segment } from "../config.ts";
-import { ApiError, Azure, mapBounded, unavailable } from "./http.ts";
-import { ref } from "./reviews.ts";
+import { ApiError, Azure, chunks, mapBounded, unavailable } from "./http.ts";
+import { identityKeys, normalizeId, ref, type Memberships } from "./reviews.ts";
 
 export type State =
   | "Queued"
@@ -137,7 +137,9 @@ const build = z.object({
 });
 const record = z.object({
   id: z.string(),
-  identifier: z.string().optional(),
+  identifier: z.string().nullish(),
+  type: z.string().nullish(),
+  refName: z.string().nullish(),
   name: z.string().optional(),
   state: z.string(),
   attempt: z.number().int().optional(),
@@ -146,18 +148,25 @@ const record = z.object({
   issues: z.array(message).nullable().optional(),
 });
 type TimelineRecord = z.infer<typeof record>;
+const checkpointId = z.guid();
 
 export function runRequests(row: PipelineRow, records: TimelineRecord[], validation: (string | undefined)[]) {
   const rows: PipelineRow[] = [];
+  const approvalIds: string[] = [];
   const current = new Map<string, TimelineRecord>();
   for (const record of records) {
     const key = record.identifier || record.id;
     if (!current.has(key) || (record.attempt ?? 1) >= (current.get(key)?.attempt ?? 1)) current.set(key, record);
   }
   for (const record of current.values()) {
-    if (
-      lower(record.state) === "inprogress" &&
-      (lower(record.task?.name) === "manualvalidation" || (!record.task && lower(record.name) === "manual validation"))
+    if (lower(record.state) !== "inprogress") continue;
+    if (lower(record.type ?? undefined) === "checkpoint.approval") {
+      const id = normalizeId(record.id);
+      if (checkpointId.safeParse(id).success) approvalIds.push(id);
+    } else if (
+      lower(record.refName ?? undefined) === "manualvalidation" ||
+      lower(record.task?.name) === "manualvalidation" ||
+      (!record.task && lower(record.name) === "manual validation")
     ) {
       rows.push({
         ...row,
@@ -184,18 +193,32 @@ export function runRequests(row: PipelineRow, records: TimelineRecord[], validat
       event: "permission",
     });
   }
-  return rows;
+  return { rows, approvalIds };
 }
 
 const approval = z.object({
   id: z.string(),
   status: z.string(),
   createdOn: z.string().optional(),
+  blockedApprovers: z.array(ref).nullish(),
+  steps: z
+    .array(
+      z.object({
+        assignedApprover: ref.nullish(),
+        actualApprover: ref.nullish(),
+        status: z.string(),
+      }),
+    )
+    .nullish(),
 });
 const classicApproval = z.object({
   id,
   status: z.string(),
   createdOn: z.string().optional(),
+  approver: ref.nullish(),
+  approvedBy: ref.nullish(),
+  approvalType: z.string().nullish(),
+  attempt: z.number().int().nullish(),
   release: entry,
   releaseDefinition: entry.optional(),
   releaseEnvironment: entry.optional(),
@@ -233,7 +256,25 @@ const deployment = z.object({
 const paged = { project: true, paging: "token" } as const;
 const releaseOptions = { ...paged, route: "release" } as const;
 
-export async function classicReleases(api: Azure, now: number, skipProbe: boolean) {
+const isIdentity = (identity: z.infer<typeof ref> | null | undefined, keys: Set<string>) =>
+  !!identity && identityKeys(identity).some((key) => keys.has(key));
+
+function approvalViewer({ user, groups }: Memberships) {
+  const identities = [user, ...groups];
+  return {
+    personal: new Set(identityKeys(user)),
+    eligible: new Set(identities.flatMap(identityKeys)),
+  };
+}
+
+function approvalAttempt(item: z.infer<typeof classicApproval>) {
+  if (item.releaseEnvironment && item.approvalType && item.attempt != null) {
+    return `${item.release.id}:${item.releaseEnvironment.id}:${lower(item.approvalType)}:${item.attempt}`;
+  }
+  return undefined;
+}
+
+export async function classicReleases(api: Azure, now: number, skipProbe: boolean, membership: Memberships) {
   const rows: PipelineRow[] = [];
   if (skipProbe) return { available: false, rows };
   const root = api.config.projectRoot;
@@ -258,11 +299,27 @@ export async function classicReleases(api: Azure, now: number, skipProbe: boolea
   const recent = await list({ minCreatedTime: new Date(now - 30 * 86_400_000).toISOString() });
   // EnvironmentStatus is a flags enum; include older in-progress deployments.
   const active = await list({ environmentStatusFilter: 2 });
-  const classicApprovals = await api.list("release", "release/approvals", classicApproval, {
-    ...releaseOptions,
-    topKey: "top",
-    query: { statusFilter: "pending", includeMyGroupApprovals: "true" },
-  });
+  const viewer = approvalViewer(membership);
+  const listApprovals = (statusFilter: "pending" | "approved", releaseIds?: number[]) =>
+    api.list("release", "release/approvals", classicApproval, {
+      ...releaseOptions,
+      topKey: "top",
+      query: { statusFilter, includeMyGroupApprovals: "false", releaseIdsFilter: releaseIds?.join(",") },
+    });
+  const classicApprovals = (await listApprovals("pending")).filter(
+    (item) =>
+      lower(item.status) === "pending" &&
+      isIdentity(item.approver, viewer.eligible) &&
+      !isIdentity(item.approvedBy, viewer.personal),
+  );
+  const releaseIds = [...new Set(classicApprovals.filter(approvalAttempt).map((item) => item.release.id))];
+  const approvedAttempts = new Set(
+    (await mapBounded(chunks(releaseIds, 50), (batch) => listApprovals("approved", batch)))
+      .flat()
+      .filter((item) => lower(item.status) === "approved" && isIdentity(item.approvedBy, viewer.personal))
+      .map(approvalAttempt)
+      .filter((attempt): attempt is string => attempt !== undefined),
+  );
   const releases = new Map([...recent, ...active].map((item) => [item.id, item]));
   const releaseRow = (item: z.infer<typeof release>): PipelineRow => ({
     key: `release:${item.id}`,
@@ -325,7 +382,8 @@ export async function classicReleases(api: Azure, now: number, skipProbe: boolea
     }
   }
   for (const approval of classicApprovals) {
-    if (lower(approval.status) !== "pending") continue;
+    const attempt = approvalAttempt(approval);
+    if (attempt && approvedAttempts.has(attempt)) continue;
     const definition = approval.releaseDefinition ?? releases.get(approval.release.id)?.releaseDefinition;
     rows.push({
       key: `classic-approval:${approval.id}`,
@@ -397,9 +455,17 @@ async function deployments(api: Azure) {
   );
 }
 
-export async function pipelines(api: Azure, now: number, skipRelease: boolean): Promise<PipelineData> {
+export async function pipelines(
+  api: Azure,
+  now: number,
+  skipRelease: boolean,
+  membership: Memberships,
+): Promise<PipelineData> {
   const root = api.config.projectRoot;
-  const definitions = await api.list("build", "build/definitions", named, paged);
+  const definitions = await api.list("build", "build/definitions", named, {
+    ...paged,
+    query: { queryOrder: "lastModifiedDescending" },
+  });
   const live = await api.list("build", "build/builds", build, {
     ...paged,
     query: { statusFilter: "inProgress,notStarted,postponed,cancelling" },
@@ -468,35 +534,66 @@ export async function pipelines(api: Azure, now: number, skipRelease: boolean): 
         records.push(...(await loadTimeline(`/${segment(parent.details.id)}`)));
       }
     }
-    return runRequests(runRow(item), records, item.validationResults?.map((item) => item.message) ?? []);
+    const run = runRow(item);
+    return { run, ...runRequests(run, records, item.validationResults?.map((item) => item.message) ?? []) };
   });
-  rows.push(...timelines.flat());
-  const approvals = await optional(() =>
-    api.list("checks", "pipelines/approvals", approval, {
-      ...paged,
-      topKey: "top",
-      query: { state: "pending" },
-    }),
+  const checkpointRuns = new Map<string, PipelineRow | undefined>();
+  for (const timeline of timelines) {
+    rows.push(...timeline.rows);
+    for (const id of timeline.approvalIds) {
+      if (!checkpointRuns.has(id)) checkpointRuns.set(id, timeline.run);
+      else if (checkpointRuns.get(id)?.key !== timeline.run.key) checkpointRuns.set(id, undefined);
+    }
+  }
+  const approvalIds = [...checkpointRuns].filter(([, run]) => run !== undefined).map(([id]) => id);
+  const viewer = approvalViewer(membership);
+  const approvals = await optional(async () =>
+    (
+      await mapBounded(chunks(approvalIds, 50), (ids) =>
+        api.list("checks", "pipelines/approvals", approval, {
+          ...paged,
+          topKey: "top",
+          query: { approvalIds: ids.join(","), $expand: "steps" },
+        }),
+      )
+    ).flat(),
   );
+  const unresolved = new Set(approvalIds);
   if (approvals) {
     for (const item of approvals) {
-      if (lower(item.status) !== "pending") continue;
+      const id = normalizeId(item.id);
+      const run = checkpointRuns.get(id);
+      if (!run) continue;
+      if (lower(item.status) !== "pending" || item.steps?.length) unresolved.delete(id);
+      if (
+        lower(item.status) !== "pending" ||
+        item.blockedApprovers?.some((identity) => isIdentity(identity, viewer.personal)) ||
+        item.steps?.some(
+          (step) => lower(step.status) === "approved" && isIdentity(step.actualApprover, viewer.personal),
+        ) ||
+        !item.steps?.some(
+          (step) => lower(step.status) === "pending" && isIdentity(step.assignedApprover, viewer.eligible),
+        )
+      )
+        continue;
       rows.push({
-        key: `approval:${item.id}`,
-        pipeline: "Project Approvals",
-        title: `YAML approval ${item.id.slice(0, 8)}`,
+        ...run,
+        key: `approval:${id}`,
         kind: "Request",
         state: "Approval Requested",
         check: "YAML Approval",
-        date: item.createdOn,
-        url: `${root}/_build`,
+        date: item.createdOn ?? run.date,
+        result: undefined,
         event: "approval",
       });
     }
   }
   const environments = await deployments(api);
   if (environments) rows.push(...environments);
-  const classic = (await optional(() => classicReleases(api, now, skipRelease))) ?? { available: false, rows: [] };
+  const classic = (await optional(() => classicReleases(api, now, skipRelease, membership))) ?? {
+    available: false,
+    rows: [],
+  };
   rows.push(...classic.rows);
   const unique = [...new Map(rows.map((row) => [row.key, row])).values()];
   const newest = new Map<string, PipelineRow>();
@@ -526,7 +623,9 @@ export async function pipelines(api: Azure, now: number, skipRelease: boolean): 
         : []),
       ...(!approvals
         ? ["The project YAML approvals API is not available to this PAT or server. Check runs in Azure DevOps."]
-        : []),
+        : unresolved.size || checkpointRuns.size > approvalIds.length
+          ? ["Some YAML approval checkpoints could not be verified. Check those runs in Azure DevOps."]
+          : []),
     ],
   };
 }

@@ -43,7 +43,7 @@ export default function Pipelines() {
   );
   const core = <CoreActions run={() => void run()} project={snapshot?.projectUrl} reset={() => change("", "")} />;
   const sections = [
-    ["Actionable Requests", rows.filter((row) => actionStates.has(row.state))],
+    ["Pipeline Approvals & Requests", rows.filter((row) => actionStates.has(row.state))],
     ["Runs and Deployments", rows.filter((row) => row.kind !== "Pipeline" && !actionStates.has(row.state))],
     ["All Pipeline Definitions", rows.filter((row) => row.kind === "Pipeline")],
   ] as const;
@@ -87,7 +87,17 @@ export default function Pipelines() {
       {problem || snapshot?.notes.length ? (
         <List.Section title="Refresh and Capabilities">
           {[...(problem ? [problem] : []), ...(snapshot?.notes ?? [])].map((note) => (
-            <List.Item key={note} title={note} icon={Icon.Info} actions={<ActionPanel>{core}</ActionPanel>} />
+            <List.Item
+              key={note}
+              title={note}
+              icon={Icon.Info}
+              actions={
+                <ActionPanel>
+                  {core}
+                  {note === problem && <Action.CopyToClipboard title="Copy Refresh Error" content={note} />}
+                </ActionPanel>
+              }
+            />
           ))}
         </List.Section>
       ) : null}

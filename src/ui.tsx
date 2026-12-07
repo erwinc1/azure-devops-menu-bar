@@ -1,6 +1,7 @@
 import {
   Action,
   ActionPanel,
+  Cache,
   environment,
   getPreferenceValues,
   Icon,
@@ -11,10 +12,10 @@ import {
 } from "@raycast/api";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { actionStates, type PipelineRow } from "./azure/pipelines.ts";
-import type { Review } from "./azure/reviews.ts";
+import { needsReview, type Review, type ReviewVisibility } from "./azure/reviews.ts";
 import type { EventKind, Prefs } from "./config.ts";
 import { demoSnapshot } from "./demo.ts";
-import { refresh, type Result } from "./monitor.ts";
+import { readCachedSnapshot, refresh, type Result } from "./monitor.ts";
 
 const eventNames: Record<EventKind, string> = {
   direct: "direct review",
@@ -35,45 +36,91 @@ async function notify(events: NonNullable<Result["events"]>) {
   await showHUD(`Azure DevOps: ${summary}`);
 }
 
-export function useMonitor(scheduled = false) {
-  const [result, setResult] = useState<Result>();
-  const [loading, setLoading] = useState(true);
-  const active = useRef(false);
-  const run = useCallback(async (background = false) => {
-    if (active.current) return;
-    active.current = true;
-    setLoading(true);
+export function useMonitor(mode: "view" | "menu" | "background" = "view") {
+  const [result, setResult] = useState<Result>(() => {
+    if (mode === "view") return {};
+    if (environment.isDevelopment && demoSnapshot) return { snapshot: demoSnapshot };
     try {
-      if (environment.isDevelopment && demoSnapshot) {
-        setResult({ snapshot: demoSnapshot });
-        return;
-      }
-      const next = await refresh(environment.supportPath, getPreferenceValues<Prefs>(), background);
-      setResult((previous) =>
-        next.snapshot || !next.problem?.startsWith("Another command") ? next : { ...previous, ...next },
-      );
-      if (next.events?.length) {
-        try {
-          await notify(next.events);
-        } catch {
-          setResult({ ...next, problem: "This Raycast session could not display the event HUD." });
-        }
-      }
+      return readCachedSnapshot(environment.supportPath, getPreferenceValues<Prefs>());
     } catch {
-      setResult({ problem: "Could not load Extension Preferences or finish the refresh." });
-    } finally {
-      active.current = false;
-      setLoading(false);
+      return { problem: "Could not load Extension Preferences." };
     }
-  }, []);
+  });
+  const [refreshing, setRefreshing] = useState<"automatic" | "manual" | undefined>("automatic");
+  const active = useRef(false);
+  const run = useCallback(
+    async (automatic = false) => {
+      if (active.current) return;
+      active.current = true;
+      setRefreshing(automatic ? "automatic" : "manual");
+      try {
+        if (environment.isDevelopment && demoSnapshot) {
+          setResult({ snapshot: demoSnapshot });
+          return;
+        }
+        const next = await refresh(
+          environment.supportPath,
+          getPreferenceValues<Prefs>(),
+          automatic && mode === "background",
+          {
+            onCached: (snapshot) => setResult({ snapshot }),
+            respectInterval: automatic && mode === "menu",
+          },
+        );
+        setResult(next);
+        if (next.events?.length) {
+          try {
+            await notify(next.events);
+          } catch {
+            setResult({ ...next, problem: "This Raycast session could not display the event HUD." });
+          }
+        }
+      } catch {
+        setResult({ problem: "Could not load Extension Preferences or finish the refresh." });
+      } finally {
+        active.current = false;
+        setRefreshing(undefined);
+      }
+    },
+    [mode],
+  );
   useEffect(() => {
-    void run(scheduled);
-  }, [run, scheduled]);
-  return { ...result, loading, run };
+    void run(true);
+  }, [run]);
+  return { ...result, loading: refreshing !== undefined, manualLoading: refreshing === "manual", run };
 }
 
 export type Filters = Record<string, string>;
 export type Facet = { key: string; title: string; values: string[] };
+const displayCache = new Cache();
+const reviewVisibilityFilters = [
+  { key: "includeDrafts", label: "Draft Pull Requests", cacheKey: "include-draft-pull-requests" },
+  { key: "includeApproved", label: "Pull Requests I Approved", cacheKey: "include-approved-pull-requests" },
+] as const;
+
+export function useReviewVisibility(readiness?: string, clearReadiness?: () => void) {
+  const [saved, setSaved] = useState<ReviewVisibility>(() =>
+    Object.fromEntries(
+      reviewVisibilityFilters.map(({ key, cacheKey }) => [key, displayCache.get(cacheKey) === "true"]),
+    ),
+  );
+  const visibility = {
+    ...saved,
+    includeDrafts: readiness ? readiness === "Draft" : saved.includeDrafts,
+  };
+  const toggles = reviewVisibilityFilters.map(({ key, label, cacheKey }) => ({
+    key,
+    title: `${visibility[key] ? "Hide" : "Show"} ${label}`,
+    onAction: () => {
+      const next = !visibility[key];
+      displayCache.set(cacheKey, String(next));
+      setSaved((previous) => ({ ...previous, [key]: next }));
+      if (key === "includeDrafts" && readiness) clearReadiness?.();
+    },
+  }));
+  return { visibility, toggles };
+}
+
 const allAges = ["Last 24 Hours", "Last 7 Days", "Last 30 Days", "Older Than 30 Days"];
 export const ageFacet: Facet = { key: "age", title: "Age", values: allAges };
 export const distinct = (items: (string | undefined)[]) =>
@@ -187,10 +234,11 @@ export function voteName(vote: number) {
 export const branchName = (value?: string) => value?.replace(/^refs\/heads\//u, "") ?? "";
 
 export function reviewLabel(pr: Review) {
-  return pr.assignments
+  const assignments = pr.assignments
     .map(
       (a) =>
         `${a.kind === "direct" ? "Direct" : `Group${a.name ? `: ${a.name}` : ""}`} · ${a.required ? "Required" : "Optional"}`,
     )
     .join(" / ");
+  return needsReview(pr) ? assignments : `Approved by You · ${assignments}`;
 }

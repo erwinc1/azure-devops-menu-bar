@@ -3,6 +3,46 @@ import { type Config, type Family, type Route, UserError } from "../config.ts";
 
 type Query = Record<string, string | number | undefined>;
 
+const diagnosticQueryKeys = new Set([
+  "api-version",
+  "$top",
+  "top",
+  "statusFilter",
+  "queryOrder",
+  "maxBuildsPerDefinition",
+]);
+const azureError = z.object({
+  message: z.string().optional().catch(undefined),
+  typeKey: z
+    .string()
+    .regex(/^[A-Za-z][A-Za-z0-9_]{0,95}$/u)
+    .optional()
+    .catch(undefined),
+});
+
+function describeMismatch(issues: readonly z.core.$ZodIssue[], showField: boolean) {
+  let issue: z.core.$ZodIssue | undefined = issues[0];
+  const path: PropertyKey[] = [];
+  while (issue) {
+    path.push(...issue.path);
+    if (issue.code !== "invalid_union") break;
+    // Prefer the branch that reached a field over one that rejected the envelope.
+    issue = issue.errors.flat().sort((a, b) => b.path.length - a.path.length)[0];
+  }
+  if (!issue) return "Validation failed.";
+  const field = showField
+    ? path
+        .map((part) => (typeof part === "number" ? `[${part}]` : `.${String(part)}`))
+        .join("")
+        .replace(/^\./u, "")
+    : "";
+  const input = issue.input;
+  const received =
+    input === undefined ? "missing" : input === null ? "null" : Array.isArray(input) ? "array" : typeof input;
+  const reason = issue.code === "invalid_type" ? `expected ${issue.expected}, received ${received}` : issue.code;
+  return `${field ? `${field}: ` : ""}${reason}.`;
+}
+
 export class ApiError extends UserError {
   readonly family: Family;
   readonly status: number;
@@ -18,6 +58,9 @@ export class ApiError extends UserError {
 
 export const unavailable = (error: unknown) =>
   error instanceof ApiError && ([401, 403, 404, 405, 501].includes(error.status) || error.incompatible);
+
+export const chunks = <T>(items: T[], size: number) =>
+  Array.from({ length: Math.ceil(items.length / size) }, (_, index) => items.slice(index * size, (index + 1) * size));
 
 export async function mapBounded<T, U>(items: readonly T[], work: (item: T) => Promise<U>, width = 4): Promise<U[]> {
   const results: U[] = [];
@@ -55,6 +98,38 @@ export class Azure {
     this.#authorization = `Basic ${Buffer.from(`:${pat}`).toString("base64")}`;
     this.#fetch = options.fetch ?? fetch;
     this.#signal = options.signal ?? AbortSignal.timeout(90_000);
+  }
+
+  #requestDiagnostic(path: string, url: URL) {
+    const continuation = url.searchParams.get("continuationToken");
+    const credentials = [this.#token, this.#authorization.slice(6), Buffer.from(this.#token).toString("base64")];
+    const sensitive = [...credentials, ...(continuation ? [continuation] : [])].flatMap((value) => [
+      value,
+      encodeURIComponent(value.toWellFormed()),
+      new URLSearchParams({ v: value }).toString().slice(2),
+    ]);
+    const safe = (value?: string) => {
+      if (!value || sensitive.some((secret) => value.includes(secret))) return undefined;
+      const text = value.replace(/[\p{Cc}\p{Cf}\s]+/gu, " ").trim();
+      if (!text || sensitive.some((secret) => text.includes(secret))) return undefined;
+      return text.length > 400 ? `${text.slice(0, 400)}...` : text;
+    };
+    const query = new URLSearchParams([...url.searchParams].filter(([key]) => diagnosticQueryKeys.has(key)));
+    const request = safe(`/_apis/${path}?${query}`) ?? "[request details withheld]";
+    return { request: `GET ${request}${continuation ? " (continuation page)" : ""}`, safe };
+  }
+
+  #describeBadRequest(path: string, url: URL, body: string) {
+    const { request, safe } = this.#requestDiagnostic(path, url);
+    let payload: unknown;
+    try {
+      payload = JSON.parse(body);
+    } catch {
+      // Proxies may return HTML or plain text; don't display the raw response.
+    }
+    const parsed = azureError.safeParse(payload);
+    const details = parsed.success && [safe(parsed.data.typeKey), safe(parsed.data.message)].filter(Boolean).join(": ");
+    return `Azure DevOps returned HTTP 400 for ${request}. ${details || "No safe Azure error details were available."}`;
   }
 
   async get<T>(
@@ -108,7 +183,9 @@ export class Azure {
               ? "Azure DevOps rate-limited the request. Try again later."
               : status >= 300 && status < 400
                 ? "Azure DevOps redirected the request. Check the URL and PAT; redirects are blocked."
-                : `Azure DevOps returned HTTP ${status}. Check connectivity, project access, and PAT scopes.`,
+                : status === 400
+                  ? this.#describeBadRequest(path, url, message)
+                  : `Azure DevOps returned HTTP ${status}. Check connectivity, project access, and PAT scopes.`,
             incompatible,
           );
           if (incompatible) continue;
@@ -128,8 +205,17 @@ export class Azure {
         if (canonical.includes(token) || canonical.includes(this.#authorization.slice(6))) {
           throw new ApiError(family, 0, "A response contained authentication material and was discarded.");
         }
-        const parsed = schema.safeParse(decoded);
-        if (!parsed.success) throw new ApiError(family, 0, "Azure DevOps returned an unexpected response shape.");
+        const parsed = schema.safeParse(decoded, { reportInput: true });
+        if (!parsed.success) {
+          const { request, safe } = this.#requestDiagnostic(path, url);
+          // Build schemas have fixed field names; other families can include response-supplied map keys.
+          const detail = safe(describeMismatch(parsed.error.issues, family === "build")) ?? "Validation failed.";
+          throw new ApiError(
+            family,
+            0,
+            `Azure DevOps returned an unexpected response shape (HTTP ${response.status}) for ${request}. ${detail}`,
+          );
+        }
         this.#versions.set(versionKey, version);
         return { data: parsed.data, next: response.headers.get("x-ms-continuationtoken") ?? undefined };
       } catch (error) {

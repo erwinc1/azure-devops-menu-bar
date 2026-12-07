@@ -6,7 +6,7 @@
   "title": "Azure DevOps Menu Bar",
   "description": "Review Azure DevOps pull requests, monitor pipelines, and see approvals and failures from the menu bar.",
   "icon": "icon.png",
-  "author": "REPLACE_WITH_RAYCAST_USERNAME",
+  "author": "Erwin Cavas",
   "license": "MIT",
   "platforms": [
     "macOS"
@@ -25,9 +25,9 @@
     {
       "name": "menu-bar",
       "title": "Azure DevOps Menu Bar",
-      "description": "See review assignments, pipeline runs, and actionable requests in the menu bar.",
+      "description": "See review assignments, pipeline approvals, and other pipeline requests in the menu bar.",
       "mode": "menu-bar",
-      "interval": "10m"
+      "interval": "1m"
     },
     {
       "name": "pull-requests",
@@ -40,7 +40,7 @@
       "name": "pipelines",
       "title": "Pipelines",
       "subtitle": "Azure DevOps",
-      "description": "Browse pipeline definitions, runs, results, and actionable requests.",
+      "description": "Browse pipeline definitions, runs, approvals, and other requests.",
       "mode": "view"
     }
   ],
@@ -102,11 +102,19 @@
     {
       "name": "refreshMinutes",
       "title": "Minimum Background Refresh Interval",
-      "description": "The minimum time between successful scheduled refreshes.",
+      "description": "The minimum time between refresh starts when the last refresh succeeded. Raycast's schedule is approximate.",
       "type": "dropdown",
       "required": true,
       "default": "10",
       "data": [
+        {
+          "title": "1 Minute",
+          "value": "1"
+        },
+        {
+          "title": "5 Minutes",
+          "value": "5"
+        },
         {
           "title": "10 Minutes",
           "value": "10"
@@ -215,13 +223,13 @@
     "dev": "ray develop",
     "dev:demo": "node scripts/demo.mjs",
     "build": "ray build --environment dist --output dist",
-    "lint": "node scripts/lint.mjs && eslint .",
+    "lint": "eslint .",
     "typecheck": "tsc --noEmit",
     "test": "node --test --disable-warning=MODULE_TYPELESS_PACKAGE_JSON tests/*.test.ts tests/*.test.mjs",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
     "check:store": "node scripts/check-store.mjs",
-    "publish": "npm run check:store && ray publish"
+    "publish": "npm run check:store && ray lint && ray publish"
   },
   "dependencies": {
     "@raycast/api": "2.15.1",

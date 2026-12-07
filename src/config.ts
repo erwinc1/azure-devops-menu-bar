@@ -119,7 +119,7 @@ export function configure(prefs: Prefs) {
     canceled: prefs.notifyCanceled ?? false,
   };
   const minutes = Number(prefs.refreshMinutes ?? "10");
-  if (![10, 20, 30, 60].includes(minutes)) throw new UserError("Choose a supported refresh interval.");
+  if (![1, 5, 10, 20, 30, 60].includes(minutes)) throw new UserError("Choose a supported refresh interval.");
   return {
     platform,
     hosts: { core, identity, release },
