@@ -278,10 +278,13 @@ export function matchReviews(candidates: z.infer<typeof pullRequest>[], membersh
   return [...output.values()].sort((a, b) => Date.parse(b.date) - Date.parse(a.date));
 }
 
-export async function reviews(api: Azure, membership: Memberships) {
+export async function reviews(api: Azure, membership: Memberships, extraProject?: string) {
+  if (extraProject && !membership.groups.length) return [];
+  const project = extraProject ?? true;
+  const projectRoot = extraProject ? `${api.config.hosts.core}/${segment(extraProject)}` : api.config.projectRoot;
   const fetchPRs = (path: string, direct = false) =>
     api.list("git", path, pullRequest, {
-      project: true,
+      project,
       paging: "offset",
       query: {
         "searchCriteria.status": "active",
@@ -293,20 +296,26 @@ export async function reviews(api: Azure, membership: Memberships) {
   const projectUnsupported = (error: unknown) =>
     error instanceof ApiError && (unavailable(error) || error.status === 400) && ![401, 403].includes(error.status);
   try {
-    let direct: z.infer<typeof pullRequest>[];
-    try {
-      direct = await fetchPRs(path, true);
-    } catch (error) {
-      if (!projectUnsupported(error)) throw error;
-      return matchReviews(await fetchPRs(path), membership, api.config.projectRoot);
+    if (extraProject) {
+      candidates = await fetchPRs(path);
+    } else {
+      let direct: z.infer<typeof pullRequest>[] | undefined;
+      try {
+        direct = await fetchPRs(path, true);
+      } catch (error) {
+        if (!projectUnsupported(error)) throw error;
+      }
+      candidates = !direct || membership.groups.length ? [...(direct ?? []), ...(await fetchPRs(path))] : direct;
     }
-    candidates = membership.groups.length ? [...direct, ...(await fetchPRs(path))] : direct;
   } catch (error) {
     if (!projectUnsupported(error)) throw error;
-    const repositories = await api.list("git", "git/repositories", repository, { project: true });
+    const repositories = await api.list("git", "git/repositories", repository, { project });
     candidates = (
       await mapBounded(repositories, (repo) => fetchPRs(`git/repositories/${segment(repo.id)}/pullrequests`))
     ).flat();
   }
-  return matchReviews(candidates, membership, api.config.projectRoot);
+  const matched = matchReviews(candidates, membership, projectRoot);
+  return extraProject
+    ? matched.filter((pr) => pr.assignments.some((assignment) => assignment.kind === "group"))
+    : matched;
 }

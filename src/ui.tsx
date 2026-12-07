@@ -8,51 +8,33 @@ import {
   Keyboard,
   List,
   openExtensionPreferences,
-  showHUD,
 } from "@raycast/api";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { actionStates, type PipelineRow } from "./azure/pipelines.ts";
 import { needsReview, type Review, type ReviewVisibility } from "./azure/reviews.ts";
-import type { EventKind, Prefs } from "./config.ts";
+import type { Prefs } from "./config.ts";
 import { demoSnapshot } from "./demo.ts";
 import { readCachedSnapshot, refresh, type Result } from "./monitor.ts";
+import { notify } from "./refresh-feedback.ts";
 
-const eventNames: Record<EventKind, string> = {
-  direct: "direct review",
-  group: "group review",
-  approval: "approval",
-  permission: "authorization",
-  intervention: "intervention",
-  cancellation: "cancellation request",
-  failed: "failure",
-  succeeded: "success",
-  canceled: "canceled run",
-};
-
-async function notify(events: NonNullable<Result["events"]>) {
-  const counts = new Map<EventKind, number>();
-  for (const event of events) counts.set(event.kind, (counts.get(event.kind) ?? 0) + 1);
-  const summary = [...counts].map(([kind, count]) => `${count} ${eventNames[kind]}`).join(", ");
-  await showHUD(`Azure DevOps: ${summary}`);
+function readMonitorSnapshot(): Result {
+  if (environment.isDevelopment && demoSnapshot) return { snapshot: demoSnapshot };
+  try {
+    return readCachedSnapshot(environment.supportPath, getPreferenceValues<Prefs>(), "menu");
+  } catch {
+    return { problem: "Could not load Extension Preferences." };
+  }
 }
 
 export function useMonitor(mode: "view" | "menu" | "background" = "view") {
-  const [result, setResult] = useState<Result>(() => {
-    if (mode === "view") return {};
-    if (environment.isDevelopment && demoSnapshot) return { snapshot: demoSnapshot };
-    try {
-      return readCachedSnapshot(environment.supportPath, getPreferenceValues<Prefs>());
-    } catch {
-      return { problem: "Could not load Extension Preferences." };
-    }
-  });
-  const [refreshing, setRefreshing] = useState<"automatic" | "manual" | undefined>("automatic");
+  const [result, setResult] = useState<Result>(() => (mode === "view" ? {} : readMonitorSnapshot()));
+  const [loading, setLoading] = useState(true);
   const active = useRef(false);
   const run = useCallback(
     async (automatic = false) => {
       if (active.current) return;
       active.current = true;
-      setRefreshing(automatic ? "automatic" : "manual");
+      setLoading(true);
       try {
         if (environment.isDevelopment && demoSnapshot) {
           setResult({ snapshot: demoSnapshot });
@@ -64,6 +46,7 @@ export function useMonitor(mode: "view" | "menu" | "background" = "view") {
           automatic && mode === "background",
           {
             onCached: (snapshot) => setResult({ snapshot }),
+            preferenceSource: mode === "view" ? "view" : "menu",
             respectInterval: automatic && mode === "menu",
           },
         );
@@ -79,7 +62,7 @@ export function useMonitor(mode: "view" | "menu" | "background" = "view") {
         setResult({ problem: "Could not load Extension Preferences or finish the refresh." });
       } finally {
         active.current = false;
-        setRefreshing(undefined);
+        setLoading(false);
       }
     },
     [mode],
@@ -87,7 +70,7 @@ export function useMonitor(mode: "view" | "menu" | "background" = "view") {
   useEffect(() => {
     void run(true);
   }, [run]);
-  return { ...result, loading: refreshing !== undefined, manualLoading: refreshing === "manual", run };
+  return { ...result, loading, run };
 }
 
 export type Filters = Record<string, string>;

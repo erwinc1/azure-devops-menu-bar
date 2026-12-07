@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { type Config, type Family, type Route, UserError } from "../config.ts";
+import { type Config, type Family, type Route, segment, UserError } from "../config.ts";
 
 type Query = Record<string, string | number | undefined>;
 
@@ -136,9 +136,14 @@ export class Azure {
     family: Family,
     path: string,
     schema: z.ZodType<T>,
-    options: { route?: Route; project?: boolean; query?: Query; preview?: number; preferred?: string } = {},
+    options: { route?: Route; project?: boolean | string; query?: Query; preview?: number; preferred?: string } = {},
   ) {
-    const root = options.project ? this.config.projectRoot : this.config.hosts.core;
+    const root =
+      typeof options.project === "string"
+        ? `${this.config.hosts.core}/${segment(options.project)}`
+        : options.project
+          ? this.config.projectRoot
+          : this.config.hosts.core;
     const base = options.route ? root.replace(this.config.hosts.core, this.config.hosts[options.route]) : root;
     const url = new URL(`${base}/_apis/${path}`);
     for (const [key, value] of Object.entries(options.query ?? {})) {
@@ -232,7 +237,7 @@ export class Azure {
     item: z.ZodType<T>,
     options: {
       route?: Route;
-      project?: boolean;
+      project?: boolean | string;
       query?: Query;
       preview?: number;
       preferred?: string;

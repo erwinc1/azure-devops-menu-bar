@@ -2,7 +2,7 @@ import { createHmac, randomBytes } from "node:crypto";
 import { closeSync, mkdirSync, openSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { Azure, ApiError } from "./azure/http.ts";
+import { Azure, ApiError, mapBounded } from "./azure/http.ts";
 import {
   currentUser,
   memberships,
@@ -151,6 +151,15 @@ export class Store {
       .digest("hex");
   }
 
+  savedPrProjects(tag: string) {
+    const row = this.#db.prepare("SELECT value FROM settings WHERE name = ?").get(`pr-projects:${tag}`);
+    return typeof row?.value === "string" ? row.value : undefined;
+  }
+
+  savePrProjects(tag: string, projects: string[]) {
+    this.#db.prepare("INSERT OR REPLACE INTO settings VALUES (?, ?)").run(`pr-projects:${tag}`, projects.join(","));
+  }
+
   #read<T>(table: "snapshots" | "memberships", key: string): T | undefined {
     const row = this.#db.prepare(`SELECT data FROM ${table} WHERE scope = ?`).get(key);
     return typeof row?.data === "string" ? (JSON.parse(row.data) as T) : undefined;
@@ -197,13 +206,24 @@ function visibleSnapshot(snapshot: Snapshot | undefined) {
   };
 }
 
-export function readCachedSnapshot(folder: string, prefs: Prefs): Result {
+type PreferenceSource = "view" | "menu";
+
+function resolveConfig(prefs: Prefs, config: ReturnType<typeof configure>, store: Store, source?: PreferenceSource) {
+  // Raycast can launch the menu with older preferences than its view commands.
+  if (source !== "menu") return config;
+  const tag = store.authTag(config.scope, config.pat, false);
+  const saved = tag ? store.savedPrProjects(tag) : undefined;
+  return saved === undefined ? config : configure({ ...prefs, prOnlyProjects: saved });
+}
+
+export function readCachedSnapshot(folder: string, prefs: Prefs, source?: PreferenceSource): Result {
   let store: Store | undefined;
   try {
-    const { pat, scope } = configure(prefs);
+    const config = configure(prefs);
     if (!statSync(join(folder, storeFile), { throwIfNoEntry: false })) return {};
     store = new Store(folder, { readOnly: true });
-    const tag = store.authTag(scope, pat, false);
+    const { pat, snapshotScope } = resolveConfig(prefs, config, store, source);
+    const tag = store.authTag(snapshotScope, pat, false);
     return { snapshot: visibleSnapshot(tag ? store.cached(tag)?.snapshot : undefined) };
   } catch (error) {
     return { problem: error instanceof UserError ? error.message : "Local monitor state could not be read." };
@@ -221,6 +241,7 @@ export async function refresh(
     clock?: () => number;
     onCached?: (snapshot: Snapshot | undefined) => void;
     respectInterval?: boolean;
+    preferenceSource?: PreferenceSource;
   } = {},
 ): Promise<Result> {
   let store: Store | undefined;
@@ -229,20 +250,22 @@ export async function refresh(
   let tag: string | undefined;
   const clock = options.clock ?? Date.now;
   try {
-    const { pat, ...config } = configure(prefs);
+    const initialConfig = configure(prefs);
     store = new Store(folder);
     try {
       store.begin();
     } catch (error) {
       if (!busy(error)) throw error;
-      const tag = store.authTag(config.scope, pat, false);
+      const { pat, snapshotScope } = resolveConfig(prefs, initialConfig, store, options.preferenceSource);
+      const tag = store.authTag(snapshotScope, pat, false);
       return {
         snapshot: visibleSnapshot(tag ? store.cached(tag)?.snapshot : undefined),
         problem: "Another command is refreshing. Try again shortly.",
       };
     }
     transaction = true;
-    tag = store.authTag(config.scope, pat);
+    const { pat, ...config } = resolveConfig(prefs, initialConfig, store, options.preferenceSource);
+    tag = store.authTag(config.snapshotScope, pat);
     if (!tag) throw new UserError("Could not establish the local credential binding.");
     const cached = store.cached(tag);
     fallback = visibleSnapshot(cached?.snapshot);
@@ -262,7 +285,8 @@ export async function refresh(
     const authenticated = await currentUser(api);
     const userKey = digest(JSON.stringify([config.platform, config.hosts.core, normalizeId(authenticated.id)]));
     const scope = digest(JSON.stringify([config.scope, userKey]));
-    const prior = store.snapshot(scope);
+    const snapshotKey = digest(JSON.stringify([config.snapshotScope, userKey]));
+    const prior = store.snapshot(snapshotKey);
     fallback = cached ? visibleSnapshot(prior?.snapshot) : undefined;
     const cachedGroups = store.groups(userKey);
     let groupData: Memberships;
@@ -272,7 +296,28 @@ export async function refresh(
       groupData = await memberships(api, authenticated);
       store.saveGroups(userKey, { expires: start + 30 * 60_000, value: groupData });
     }
-    const reviewData = await reviews(api, groupData);
+    const mainReviews = await reviews(api, groupData);
+    const extraReviews = await mapBounded(
+      config.prOnlyProjects,
+      async (project) => {
+        try {
+          return { rows: await reviews(api, groupData, project) };
+        } catch (error) {
+          if (error instanceof ApiError && [403, 404].includes(error.status)) {
+            return {
+              rows: [],
+              note: `PR-only project "${project}" is unavailable (HTTP ${error.status}). Check its name and access.`,
+            };
+          }
+          throw error;
+        }
+      },
+      2,
+    );
+    const reviewData = new Map(mainReviews.map((pr) => [pr.key, pr]));
+    for (const { rows } of extraReviews) {
+      for (const pr of rows) if (!reviewData.has(pr.key)) reviewData.set(pr.key, pr);
+    }
     const sinceProbe = start - (prior?.releaseProbe ?? 0);
     const skipRelease = Boolean(
       scheduled && cached && prior?.snapshot.release === "unavailable" && sinceProbe >= 0 && sinceProbe < 86_400_000,
@@ -280,8 +325,9 @@ export async function refresh(
     const pipelineData = await pipelines(api, start, skipRelease, groupData);
     const snapshot: Snapshot = {
       ...pipelineData,
+      notes: [...pipelineData.notes, ...extraReviews.flatMap(({ note }) => (note ? [note] : []))],
       updated: clock(),
-      reviews: reviewData,
+      reviews: [...reviewData.values()].sort((a, b) => Date.parse(b.date) - Date.parse(a.date)),
       projectUrl: config.projectRoot,
       approvalQueueVersion,
     };
@@ -292,12 +338,16 @@ export async function refresh(
       (fingerprint) => store!.remember(scope, fingerprint),
       config.notifications,
     );
-    store.save(scope, tag, {
+    store.save(snapshotKey, tag, {
       snapshot,
       releaseProbe: skipRelease ? (prior?.releaseProbe ?? start) : start,
       includesApprovedReviews: true,
       refreshStarted: start,
     });
+    if (options.preferenceSource === "view") {
+      const sharedTag = store.authTag(config.scope, pat, false);
+      if (sharedTag) store.savePrProjects(sharedTag, config.prOnlyProjects);
+    }
     store.finish(true);
     transaction = false;
     return { snapshot, events };

@@ -10,11 +10,12 @@ import {
 } from "@raycast/api";
 import { actionStates } from "./azure/pipelines.ts";
 import { groupReviewsByRepository, matchesReviewVisibility } from "./azure/reviews.ts";
+import { launchRefresh } from "./refresh-feedback.ts";
 import { reviewLabel, statusIcon, useReviewVisibility, useMonitor } from "./ui.tsx";
 
 export default function MenuBar() {
   const background = environment.launchType === LaunchType.Background;
-  const { snapshot, loading, manualLoading, problem, run } = useMonitor(background ? "background" : "menu");
+  const { snapshot, loading, problem } = useMonitor(background ? "background" : "menu");
   const { visibility, toggles } = useReviewVisibility();
   const requests = snapshot?.rows.filter((row) => actionStates.has(row.state) && row.kind !== "Pipeline") ?? [];
   const reviews = snapshot?.reviews.filter((pr) => matchesReviewVisibility(pr, visibility)) ?? [];
@@ -23,11 +24,10 @@ export default function MenuBar() {
   return (
     <MenuBarExtra
       title={badge}
-      isLoading={loading && (background || manualLoading || !snapshot)}
+      isLoading={loading}
       tooltip="Azure DevOps: visible pull requests · pipeline approvals and requests"
     >
       <MenuBarExtra.Section title={snapshot ? `Synced ${new Date(snapshot.updated).toLocaleString()}` : "Azure DevOps"}>
-        {!snapshot && loading && <MenuBarExtra.Item icon={Icon.Clock} title="Loading Azure DevOps..." />}
         {problem && <MenuBarExtra.Item icon={Icon.ExclamationMark} title={problem} />}
         {problem && (
           <MenuBarExtra.Item
@@ -36,7 +36,7 @@ export default function MenuBar() {
             onAction={() => Clipboard.copy(problem)}
           />
         )}
-        <MenuBarExtra.Item icon={Icon.ArrowClockwise} title="Refresh Now" onAction={() => void run()} />
+        <MenuBarExtra.Item icon={Icon.ArrowClockwise} title="Refresh Now" onAction={launchRefresh} />
         <MenuBarExtra.Item
           icon={Icon.Code}
           title="Browse Pull Requests"

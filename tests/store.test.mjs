@@ -36,12 +36,13 @@ test("Store visual metadata requires the advertised PNG dimensions", async () =>
   assert.equal(problems.length, 4);
 });
 
-test("manifest exposes exactly the three requested macOS commands and a password preference", () => {
+test("manifest exposes the macOS menu and browse views, without a separate refresh window", () => {
   assert.deepEqual(manifest.platforms, ["macOS"]);
   assert.deepEqual(
     manifest.commands.map((command) => command.name),
-    ["menu-bar", "pull-requests", "pipelines"],
+    ["menu-bar", "pull-requests", "pipelines", "refresh-now"],
   );
+  assert.equal(manifest.commands.find(({ name }) => name === "refresh-now").mode, "no-view");
   assert.equal(manifest.commands[0].interval, "1m");
   const refresh = manifest.preferences.find((pref) => pref.name === "refreshMinutes");
   assert.equal(refresh.default, "10");

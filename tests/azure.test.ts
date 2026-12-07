@@ -57,6 +57,17 @@ test("Server preserves virtual directory, port, and collection and rejects unsaf
   assert.throws(() => configure({ ...server, project: "../oops" }), /valid URL segment/u);
 });
 
+test("PR-only projects are deduplicated, scoped to the same organization, and independently cacheable", () => {
+  const config = configure({ ...prefs, prOnlyProjects: "Extra Project, project atlas, Other, extra project " });
+  const reordered = configure({ ...prefs, prOnlyProjects: "Other, Extra Project" });
+  assert.deepEqual(config.prOnlyProjects, ["extra project", "Other"]);
+  assert.equal(config.scope, configure(prefs).scope);
+  assert.equal(config.snapshotScope, reordered.snapshotScope);
+  assert.notEqual(config.snapshotScope, config.scope);
+  assert.throws(() => configure({ ...prefs, prOnlyProjects: "https://other.example.test" }), /valid URL segment/u);
+  assert.throws(() => configure({ ...prefs, prOnlyProjects: prefs.pat }), /only in the Personal Access Token/u);
+});
+
 test("version incompatibility retries and remembers a working version; permission failures don't retry", async () => {
   const seen: (string | null)[] = [];
   const api = client(

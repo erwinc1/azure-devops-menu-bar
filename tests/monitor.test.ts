@@ -3,6 +3,7 @@ import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
+import { matchesReviewVisibility } from "../src/azure/reviews.ts";
 import { configure, digest, type Prefs } from "../src/config.ts";
 import { eventsIn, readCachedSnapshot, refresh, Store, transitions, type Snapshot } from "../src/monitor.ts";
 
@@ -13,6 +14,7 @@ const prefs: Prefs = {
   pat: "demo-fake-pat-only-for-local-tests",
 };
 const guid = "bc66aab0-b637-4339-b269-92bf1d5a81fa";
+const approvalId = "bc66aab0-b637-4339-b269-92bf1d5a81fb";
 const now = Date.parse("2026-12-07T13:00:00.000Z");
 const finish = new Date(now + 5_000).toISOString();
 
@@ -110,7 +112,14 @@ test("rollback is atomic for snapshots, membership and the ledger; readers see t
 
 function mockAzure() {
   const calls: URL[] = [];
-  const state = { failed: false, incomplete: false, forbidden: false, reviewVote: undefined as number | undefined };
+  const state = {
+    failed: false,
+    incomplete: false,
+    forbidden: false,
+    reviewVote: undefined as number | undefined,
+    approval: undefined as "pending" | "approved" | undefined,
+  };
+  const definition = { id: 1, name: "Continuous Integration" };
   const fetcher: typeof fetch = async (resource) => {
     const url = new URL(String(resource));
     calls.push(url);
@@ -136,8 +145,7 @@ function mockAzure() {
           },
         ],
       });
-    if (url.pathname.endsWith("build/definitions"))
-      return Response.json({ value: [{ id: 1, name: "Continuous Integration" }] });
+    if (url.pathname.endsWith("build/definitions")) return Response.json({ value: [definition] });
     if (url.pathname.endsWith("build/builds")) {
       if (state.incomplete) return Response.json({ message: prefs.pat }, { status: 503 });
       if (url.searchParams.get("statusFilter") === "completed" && state.failed) {
@@ -145,7 +153,7 @@ function mockAzure() {
           value: [
             {
               id: 2,
-              definition: { id: 1, name: "Continuous Integration" },
+              definition,
               status: "completed",
               result: "failed",
               finishTime: finish,
@@ -153,7 +161,26 @@ function mockAzure() {
           ],
         });
       }
-      return Response.json({ value: [] });
+      return Response.json({
+        value:
+          url.searchParams.get("statusFilter") !== "completed" && state.approval
+            ? [{ id: 3, definition, status: "inProgress" }]
+            : [],
+      });
+    }
+    if (url.pathname.endsWith("build/builds/3/timeline")) {
+      return Response.json({ records: [{ id: approvalId, type: "Checkpoint.Approval", state: "inProgress" }] });
+    }
+    if (url.pathname.endsWith("pipelines/approvals")) {
+      return Response.json({
+        value: [
+          {
+            id: approvalId,
+            status: state.approval,
+            steps: [{ status: state.approval, assignedApprover: { id: guid } }],
+          },
+        ],
+      });
     }
     if (url.pathname.includes("environments") || url.hostname.startsWith("vsrm.")) {
       return Response.json({}, { status: 403 });
@@ -249,6 +276,155 @@ test("opening the menu skips fresh snapshots, while a stale or manual refresh fe
   assert.equal((await run(600_000, true)).snapshot?.updated, now + 600_000);
   assert.ok(calls.length > requests);
   assert.equal((await run(600_001, false)).snapshot?.updated, now + 600_001);
+});
+
+test("manual refresh clears a resolved YAML approval before the next scheduled refresh", async (t) => {
+  const folder = await folderFor(t);
+  const { fetcher, state } = mockAzure();
+  const run = (elapsed: number, respectInterval: boolean) =>
+    refresh(folder, prefs, false, { fetch: fetcher, clock: () => now + elapsed, respectInterval });
+  const approvalsIn = (snapshot?: Snapshot) => snapshot?.rows.filter((row) => row.state === "Approval Requested");
+  state.approval = "pending";
+  const first = await run(0, true);
+  assert.equal(first.problem, undefined);
+  assert.deepEqual(
+    approvalsIn(first.snapshot)?.map((row) => row.key),
+    [`approval:${approvalId}`],
+  );
+  state.approval = "approved";
+  const cached = await run(10_000, true);
+  assert.equal(cached.snapshot?.updated, now);
+  assert.deepEqual(
+    approvalsIn(cached.snapshot)?.map((row) => row.key),
+    [`approval:${approvalId}`],
+  );
+  const manual = await run(10_001, false);
+  assert.equal(manual.problem, undefined);
+  assert.equal(manual.snapshot?.updated, now + 10_001);
+  assert.deepEqual(approvalsIn(manual.snapshot), []);
+  assert.deepEqual(approvalsIn(readCachedSnapshot(folder, prefs).snapshot), []);
+});
+
+test("PR-only projects add group-assigned reviews but never pipelines or direct-only PRs", async (t) => {
+  const folder = await folderFor(t);
+  const { fetcher } = mockAzure();
+  const group = { id: "member-group", descriptor: "Group;member" };
+  const pr = (pullRequestId: number, reviewers: { id: string; vote?: number; isRequired?: boolean }[]) => ({
+    pullRequestId,
+    title: `Review ${pullRequestId}`,
+    status: "active",
+    repository: { id: `repo-${pullRequestId}`, name: "Repo" },
+    creationDate: finish,
+    reviewers,
+  });
+  const extras: URL[] = [];
+  const fetchExtra: typeof fetch = async (resource, init) => {
+    const url = new URL(String(resource));
+    if (url.pathname.endsWith("identities")) {
+      return Response.json({
+        value: url.searchParams.has("descriptors")
+          ? [{ ...group, memberOf: [] }]
+          : [{ id: guid, memberOf: [group.descriptor] }],
+      });
+    }
+    if (url.pathname.includes("/Missing%20Project/")) return Response.json({}, { status: 404 });
+    const isExtra = url.pathname.includes("/Extra%20Project/");
+    if (isExtra) extras.push(url);
+    if (url.pathname.endsWith("git/pullrequests")) {
+      const rows = isExtra
+        ? [
+            pr(2, [{ id: group.id, isRequired: true }]),
+            pr(3, [{ id: group.id, isRequired: false }]),
+            pr(4, [{ id: guid }]),
+            pr(5, [{ id: group.id }, { id: guid, vote: 5 }]),
+            pr(6, [{ id: "another-group" }]),
+          ]
+        : [pr(1, [{ id: guid }])];
+      return Response.json({ value: url.searchParams.get("$skip") === "0" ? rows : [] });
+    }
+    return fetcher(resource, init);
+  };
+  assert.ok((await refresh(folder, prefs, false, { fetch: fetchExtra, clock: () => now })).snapshot);
+  const configured = { ...prefs, prOnlyProjects: "Extra Project, Missing Project" };
+  assert.equal(readCachedSnapshot(folder, configured).snapshot, undefined);
+  const result = await refresh(folder, configured, false, {
+    fetch: fetchExtra,
+    clock: () => now + 1_000,
+    preferenceSource: "view",
+  });
+  assert.equal(result.problem, undefined);
+  assert.ok(result.snapshot);
+  assert.deepEqual(
+    result.snapshot.reviews.map(({ key }) => key),
+    ["repo-1:1", "repo-2:2", "repo-3:3", "repo-5:5"],
+  );
+  assert.deepEqual(
+    result.snapshot.reviews.filter((review) => matchesReviewVisibility(review)).map(({ key }) => key),
+    ["repo-1:1", "repo-2:2", "repo-3:3"],
+  );
+  assert.deepEqual(
+    result.snapshot.reviews.slice(1, 3).map(({ assignments }) => assignments[0].required),
+    [true, false],
+  );
+  assert.match(result.snapshot.reviews[1].url, /\/Extra%20Project\/_git\/repo-2\/pullrequest\/2$/u);
+  assert.ok(extras.length > 0);
+  assert.ok(extras.every((url) => url.pathname.endsWith("/_apis/git/pullrequests")));
+  assert.ok(result.snapshot.rows.some((row) => row.url.includes("/Test%20Project/_build")));
+  assert.ok(result.snapshot.notes.some((note) => note.includes('PR-only project "Missing Project" is unavailable')));
+  assert.deepEqual(
+    readCachedSnapshot(folder, prefs).snapshot?.reviews.map(({ key }) => key),
+    ["repo-1:1"],
+  );
+  const menu = readCachedSnapshot(folder, prefs, "menu");
+  assert.equal(menu.snapshot?.updated, now + 1_000);
+  assert.deepEqual(
+    menu.snapshot?.reviews.map(({ key }) => key),
+    ["repo-1:1", "repo-2:2", "repo-3:3", "repo-5:5"],
+  );
+  assert.equal(readCachedSnapshot(folder, { ...prefs, pat: "different PAT" }, "menu").snapshot, undefined);
+  assert.equal(readCachedSnapshot(folder, { ...prefs, project: "Other Project" }, "menu").snapshot, undefined);
+  const scheduled = await refresh(folder, prefs, true, {
+    fetch: () => assert.fail("a fresh snapshot should not be fetched again"),
+    clock: () => now + 2_000,
+    preferenceSource: "menu",
+  });
+  assert.deepEqual(scheduled, menu);
+  const later = await refresh(folder, prefs, true, {
+    fetch: fetchExtra,
+    clock: () => now + 601_000,
+    preferenceSource: "menu",
+  });
+  assert.equal(later.snapshot?.updated, now + 601_000);
+  assert.deepEqual(
+    later.snapshot?.reviews.map(({ key }) => key),
+    menu.snapshot?.reviews.map(({ key }) => key),
+  );
+  const manualRun = (elapsed: number, freshPrefs: Prefs) =>
+    refresh(folder, freshPrefs, false, {
+      fetch: fetchExtra,
+      clock: () => now + elapsed,
+      preferenceSource: "view",
+    });
+  const cleared = await manualRun(602_000, { ...prefs, prOnlyProjects: "" });
+  assert.equal(cleared.snapshot?.updated, now + 602_000);
+  assert.deepEqual(
+    readCachedSnapshot(folder, configured, "menu").snapshot?.reviews.map(({ key }) => key),
+    ["repo-1:1"],
+  );
+  const restored = await manualRun(603_000, configured);
+  assert.equal(restored.snapshot?.updated, now + 603_000);
+  assert.deepEqual(
+    readCachedSnapshot(folder, prefs, "menu").snapshot?.reviews.map(({ key }) => key),
+    menu.snapshot?.reviews.map(({ key }) => key),
+  );
+  assert.deepEqual(
+    await refresh(folder, prefs, true, {
+      fetch: () => assert.fail("the manual refresh already fetched the new scope"),
+      clock: () => now + 604_000,
+      preferenceSource: "menu",
+    }),
+    readCachedSnapshot(folder, prefs, "menu"),
+  );
 });
 
 test("opening the menu hides approvals from an old project-wide snapshot and refreshes it immediately", async (t) => {

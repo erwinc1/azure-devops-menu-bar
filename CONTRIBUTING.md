@@ -11,7 +11,7 @@ npm ci
 npm run dev
 ```
 
-Keep the development watcher running. Raycast lists three entries under **Development** because it lists commands, not extensions: **Azure DevOps Menu Bar** adds the macOS menu item, while **Pull Requests** and **Pipelines** open separate searchable views. All three share the same extension preferences. Nothing is published by `npm run dev`.
+Keep the development watcher running. **Azure DevOps Menu Bar** adds the macOS menu item. **Pull Requests** and **Pipelines** open searchable views. The commands share the same extension preferences. Nothing is published by `npm run dev`.
 
 ## Smoke-test against Azure DevOps
 

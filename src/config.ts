@@ -29,6 +29,7 @@ export interface Prefs {
   organization: string;
   baseUrl?: string;
   project: string;
+  prOnlyProjects?: string;
   repository?: string;
   pat: string;
   refreshMinutes?: string;
@@ -70,6 +71,14 @@ export function configure(prefs: Prefs) {
   const pat = prefs.pat.trim();
   if (!organization || !project || !pat) throw new UserError("Set the organization or collection, project, and PAT.");
   segment(project);
+  const extraProjects = new Map<string, string>();
+  for (const entry of prefs.prOnlyProjects?.split(",") ?? []) {
+    const name = entry.trim();
+    if (!name || name.toLowerCase() === project.toLowerCase()) continue;
+    segment(name);
+    extraProjects.set(name.toLowerCase(), name);
+  }
+  const prOnlyProjects = [...extraProjects.values()];
   const org = segment(organization);
   let core: string;
   let identity: string;
@@ -94,7 +103,7 @@ export function configure(prefs: Prefs) {
   } else {
     throw new UserError("Choose Azure DevOps Services or Server in Extension Preferences.");
   }
-  if ([core, project, prefs.repository].some((value) => value?.includes(pat))) {
+  if ([core, project, prefs.prOnlyProjects, prefs.repository].some((value) => value?.includes(pat))) {
     throw new UserError("Enter the PAT only in the Personal Access Token preference.");
   }
   const overrides: Partial<Record<Family, string>> = {};
@@ -120,12 +129,15 @@ export function configure(prefs: Prefs) {
   };
   const minutes = Number(prefs.refreshMinutes ?? "10");
   if (![1, 5, 10, 20, 30, 60].includes(minutes)) throw new UserError("Choose a supported refresh interval.");
+  const scope = digest(JSON.stringify([platform, core, project.toLowerCase()]));
   return {
     platform,
     hosts: { core, identity, release },
     project,
     projectRoot: `${core}/${segment(project)}`,
-    scope: digest(JSON.stringify([platform, core, project.toLowerCase()])),
+    prOnlyProjects,
+    scope,
+    snapshotScope: extraProjects.size ? digest(JSON.stringify([scope, [...extraProjects.keys()].sort()])) : scope,
     pat,
     overrides,
     notifications,

@@ -42,6 +42,12 @@
       "subtitle": "Azure DevOps",
       "description": "Browse pipeline definitions, runs, approvals, and other requests.",
       "mode": "view"
+    },
+    {
+      "name": "refresh-now",
+      "title": "Refresh Azure DevOps",
+      "description": "Refresh the Azure DevOps menu bar without opening a window.",
+      "mode": "no-view"
     }
   ],
   "preferences": [
@@ -91,6 +97,13 @@
       "description": "Enter the exact project name or GUID.",
       "type": "textfield",
       "required": true
+    },
+    {
+      "name": "prOnlyProjects",
+      "title": "PR-Only Projects",
+      "description": "Additional project names or GUIDs in the same organization or collection, separated by commas. Only PRs assigned to one of your groups appear; pipelines stay in the main project.",
+      "type": "textfield",
+      "required": false
     },
     {
       "name": "repository",
