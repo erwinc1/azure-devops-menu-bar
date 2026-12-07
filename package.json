@@ -6,7 +6,7 @@
   "title": "Azure DevOps Menu Bar",
   "description": "Review Azure DevOps pull requests, monitor pipelines, and see approvals and failures from the menu bar.",
   "icon": "icon.png",
-  "author": "Erwin Cavas",
+  "author": "niwre",
   "license": "MIT",
   "platforms": [
     "macOS"
