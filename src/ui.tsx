@@ -1,0 +1,196 @@
+import {
+  Action,
+  ActionPanel,
+  environment,
+  getPreferenceValues,
+  Icon,
+  Keyboard,
+  List,
+  openExtensionPreferences,
+  showHUD,
+} from "@raycast/api";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { actionStates, type PipelineRow } from "./azure/pipelines.ts";
+import type { Review } from "./azure/reviews.ts";
+import type { EventKind, Prefs } from "./config.ts";
+import { demoSnapshot } from "./demo.ts";
+import { refresh, type Result } from "./monitor.ts";
+
+const eventNames: Record<EventKind, string> = {
+  direct: "direct review",
+  group: "group review",
+  approval: "approval",
+  permission: "authorization",
+  intervention: "intervention",
+  cancellation: "cancellation request",
+  failed: "failure",
+  succeeded: "success",
+  canceled: "canceled run",
+};
+
+async function notify(events: NonNullable<Result["events"]>) {
+  const counts = new Map<EventKind, number>();
+  for (const event of events) counts.set(event.kind, (counts.get(event.kind) ?? 0) + 1);
+  const summary = [...counts].map(([kind, count]) => `${count} ${eventNames[kind]}`).join(", ");
+  await showHUD(`Azure DevOps: ${summary}`);
+}
+
+export function useMonitor(scheduled = false) {
+  const [result, setResult] = useState<Result>();
+  const [loading, setLoading] = useState(true);
+  const active = useRef(false);
+  const run = useCallback(async (background = false) => {
+    if (active.current) return;
+    active.current = true;
+    setLoading(true);
+    try {
+      if (environment.isDevelopment && demoSnapshot) {
+        setResult({ snapshot: demoSnapshot });
+        return;
+      }
+      const next = await refresh(environment.supportPath, getPreferenceValues<Prefs>(), background);
+      setResult((previous) =>
+        next.snapshot || !next.problem?.startsWith("Another command") ? next : { ...previous, ...next },
+      );
+      if (next.events?.length) {
+        try {
+          await notify(next.events);
+        } catch {
+          setResult({ ...next, problem: "This Raycast session could not display the event HUD." });
+        }
+      }
+    } catch {
+      setResult({ problem: "Could not load Extension Preferences or finish the refresh." });
+    } finally {
+      active.current = false;
+      setLoading(false);
+    }
+  }, []);
+  useEffect(() => {
+    void run(scheduled);
+  }, [run, scheduled]);
+  return { ...result, loading, run };
+}
+
+export type Filters = Record<string, string>;
+export type Facet = { key: string; title: string; values: string[] };
+const allAges = ["Last 24 Hours", "Last 7 Days", "Last 30 Days", "Older Than 30 Days"];
+export const ageFacet: Facet = { key: "age", title: "Age", values: allAges };
+export const distinct = (items: (string | undefined)[]) =>
+  [...new Set(items.filter((item): item is string => Boolean(item)))].sort((a, b) => a.localeCompare(b));
+
+export function matchesAge(date: string | undefined, filter: string | undefined, now = Date.now()) {
+  if (!filter) return true;
+  const days = (now - Date.parse(date ?? "")) / 86_400_000;
+  if (!Number.isFinite(days)) return false;
+  if (filter === allAges[0]) return days <= 1;
+  if (filter === allAges[1]) return days <= 7;
+  if (filter === allAges[2]) return days <= 30;
+  return days > 30;
+}
+
+export function matchesSearch(search: string, ...values: (string | undefined)[]) {
+  const contents = values.filter(Boolean).join(" ").toLowerCase();
+  return search
+    .trim()
+    .toLowerCase()
+    .split(/\s+/u)
+    .every((word) => contents.includes(word));
+}
+
+export function FilterList({
+  filters,
+  facets,
+  selected,
+  change,
+}: {
+  filters: Filters;
+  facets: Facet[];
+  selected: string;
+  change: (key: string, value: string) => void;
+}) {
+  return (
+    <List.Dropdown
+      tooltip="Filter Results"
+      value={selected}
+      onChange={(encoded) => {
+        const [key, value] = JSON.parse(encoded) as [string, string];
+        change(key, value);
+      }}
+    >
+      <List.Dropdown.Item title="All Results (Clear Filters)" value={JSON.stringify(["", ""])} />
+      {facets.map((facet) => (
+        <List.Dropdown.Section key={facet.key} title={facet.title}>
+          <List.Dropdown.Item title={`Any ${facet.title}`} value={JSON.stringify([facet.key, ""])} />
+          {distinct([...facet.values, filters[facet.key]]).map((value) => (
+            <List.Dropdown.Item
+              key={value}
+              title={`${filters[facet.key] === value ? "✓ " : ""}${value}`}
+              value={JSON.stringify([facet.key, value])}
+            />
+          ))}
+        </List.Dropdown.Section>
+      ))}
+    </List.Dropdown>
+  );
+}
+
+export function useFilters() {
+  const [filters, setFilters] = useState<Filters>({});
+  const [selected, setSelected] = useState(JSON.stringify(["", ""]));
+  const change = useCallback((key: string, value: string) => {
+    setFilters((previous) => (key ? { ...previous, [key]: value } : {}));
+    setSelected(JSON.stringify([key, value]));
+  }, []);
+  return { filters, selected, change };
+}
+
+export function CoreActions({ run, project, reset }: { run: () => void; project?: string; reset?: () => void }) {
+  return (
+    <ActionPanel.Section>
+      <Action
+        title="Refresh Now"
+        icon={Icon.ArrowClockwise}
+        onAction={run}
+        shortcut={Keyboard.Shortcut.Common.Refresh}
+      />
+      {reset && <Action title="Clear Filters" icon={Icon.Filter} onAction={reset} />}
+      {project && <Action.OpenInBrowser title="Open Project in Azure DevOps" url={project} />}
+      <Action title="Open Extension Preferences" icon={Icon.Gear} onAction={openExtensionPreferences} />
+    </ActionPanel.Section>
+  );
+}
+
+export function statusIcon(row: PipelineRow) {
+  if (actionStates.has(row.state)) return Icon.Bell;
+  if (row.state === "Failed" || row.state === "Partially Succeeded") return Icon.ExclamationMark;
+  if (row.state === "Succeeded") return Icon.CheckCircle;
+  if (row.state === "Canceled") return Icon.XMarkCircle;
+  return row.kind === "Pipeline" ? Icon.List : Icon.Clock;
+}
+
+export function voteName(vote: number) {
+  switch (vote) {
+    case 10:
+      return "Approved";
+    case 5:
+      return "Approved With Suggestions";
+    case -5:
+      return "Waiting for Author";
+    case -10:
+      return "Rejected";
+    default:
+      return "No Vote";
+  }
+}
+
+export const branchName = (value?: string) => value?.replace(/^refs\/heads\//u, "") ?? "";
+
+export function reviewLabel(pr: Review) {
+  return pr.assignments
+    .map(
+      (a) =>
+        `${a.kind === "direct" ? "Direct" : `Group${a.name ? `: ${a.name}` : ""}`} · ${a.required ? "Required" : "Optional"}`,
+    )
+    .join(" / ");
+}
