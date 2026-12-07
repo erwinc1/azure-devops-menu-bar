@@ -4,6 +4,8 @@ import { createRequire } from "node:module";
 import { test } from "node:test";
 import { runInNewContext } from "node:vm";
 import ts from "typescript";
+import { groupReviewsByRepository, matchesReviewVisibility } from "../src/azure/reviews.ts";
+import { newReviewBadge, reviewBadges } from "../src/review-votes.ts";
 
 const require = createRequire(import.meta.url);
 async function load(path, stubs) {
@@ -203,4 +205,54 @@ test("both menu browse actions report disabled-command launch failures", async (
     { error, title: "Could Not Open Pull Requests" },
     { error, title: "Could Not Open Pipelines" },
   ]);
+});
+
+test("the menu marks repositories with visible new PRs and only the new PRs in each submenu", async () => {
+  const menu = Object.assign(() => {}, { Section: "section", Item: "item", Submenu: "submenu" });
+  const review = (key, title, repository, draft = false) => ({
+    key,
+    title,
+    repository,
+    repositoryId: repository,
+    draft,
+    assignments: [],
+  });
+  const snapshot = {
+    updated: 1,
+    rows: [],
+    notes: [],
+    reviews: [
+      review("new", "New PR", "Alpha"),
+      review("existing", "Existing PR", "Alpha"),
+      review("hidden", "Draft PR", "Beta", true),
+      review("other", "Other PR", "Beta"),
+    ],
+    newReviewKeys: ["new", "hidden"],
+  };
+  const { default: MenuBar } = await load("menu-bar.tsx", {
+    "@raycast/api": {
+      environment: { launchType: "user" },
+      LaunchType: { Background: "background" },
+      Icon: {},
+      MenuBarExtra: menu,
+    },
+    "@raycast/utils": {},
+    "./azure/pipelines.ts": {},
+    "./azure/reviews.ts": { groupReviewsByRepository, matchesReviewVisibility },
+    "./review-votes.ts": { newReviewBadge, reviewBadges },
+    "./ui.tsx": {
+      useMonitor: () => ({ snapshot }),
+      useReviewVisibility: () => ({ visibility: {}, toggles: [] }),
+    },
+  });
+  const repositories = MenuBar().props.children[1].props.children[1].props.children;
+  assert.deepEqual(
+    Array.from(repositories, (repo) => repo.props.title),
+    [`Alpha (2) ${newReviewBadge.icon}`, "Beta (1)"],
+  );
+  assert.deepEqual(
+    Array.from(repositories[0].props.children, (pr) => pr.props.title),
+    [`New PR ${newReviewBadge.icon}`, "Existing PR"],
+  );
+  assert.equal(repositories[0].props.children[0].props.tooltip, newReviewBadge.label);
 });

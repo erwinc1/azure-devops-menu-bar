@@ -128,6 +128,7 @@ function mockAzure() {
     incomplete: false,
     forbidden: false,
     reviewVote: undefined as number | undefined,
+    reviewIds: [1],
     approval: undefined as "pending" | "approved" | undefined,
   };
   const definition = { id: 1, name: "Continuous Integration" };
@@ -145,16 +146,14 @@ function mockAzure() {
       state.reviewVote !== undefined
     )
       return Response.json({
-        value: [
-          {
-            pullRequestId: 1,
-            title: "Review",
-            status: "active",
-            repository: { id: "repo", name: "Repo" },
-            creationDate: finish,
-            reviewers: [{ id: guid, vote: state.reviewVote }],
-          },
-        ],
+        value: state.reviewIds.map((id) => ({
+          pullRequestId: id,
+          title: "Review",
+          status: "active",
+          repository: { id: "repo", name: "Repo" },
+          creationDate: finish,
+          reviewers: [{ id: guid, vote: state.reviewVote }],
+        })),
       });
     if (url.pathname.endsWith("build/definitions")) return Response.json({ value: [definition] });
     if (url.pathname.endsWith("build/builds")) {
@@ -574,6 +573,32 @@ test("partial refreshes retain a complete baseline and do not mark events seen",
   state.failed = true;
   assert.deepEqual((await run(30_000)).events, []);
   assert.ok(!(await readFile(join(folder, "monitor-v1.sqlite"))).includes(prefs.pat));
+});
+
+test("PRs added in a successful refresh are new until the next successful refresh", async (t) => {
+  const folder = await folderFor(t);
+  const { fetcher, state } = mockAzure();
+  const run = (time: number) => refresh(folder, prefs, false, { fetch: fetcher, clock: () => time });
+  state.reviewVote = 0;
+  assert.equal((await run(now)).snapshot?.newReviewKeys, undefined);
+
+  state.reviewIds.push(2, 3);
+  state.reviewVote = -5;
+  const newKeys = ["repo:2", "repo:3"];
+  assert.deepEqual((await run(now + 1_000)).snapshot?.newReviewKeys, newKeys);
+  assert.deepEqual(readCachedSnapshot(folder, prefs).snapshot?.newReviewKeys, newKeys);
+
+  state.reviewIds.push(4);
+  state.incomplete = true;
+  const partial = await run(now + 2_000);
+  assert.match(partial.problem ?? "", /HTTP 503/u);
+  assert.deepEqual(partial.snapshot?.newReviewKeys, newKeys);
+
+  state.incomplete = false;
+  assert.deepEqual((await run(now + 3_000)).snapshot?.newReviewKeys, ["repo:4"]);
+  const refreshed = await run(now + 4_000);
+  assert.equal(refreshed.snapshot?.reviews.length, 4);
+  assert.equal(refreshed.snapshot.newReviewKeys, undefined);
 });
 
 test("changed or rejected credentials never expose the prior credential's cached snapshot", async (t) => {

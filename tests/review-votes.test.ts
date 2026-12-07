@@ -36,3 +36,13 @@ test("a required check failure appends one warning even on approved PRs", () => 
     assert.deepEqual(reviewBadges({ assignments, requiredChecks }), [voteState(10)]);
   }
 });
+
+test("a new PR badge appears alongside votes and checks", () => {
+  const pr = {
+    assignments: [{ key: "direct", kind: "direct" as const, vote: 0, required: true }],
+    requiredChecks: "failed" as const,
+  };
+  const badges = reviewBadges(pr);
+  assert.deepEqual(reviewBadges(pr, true), [{ icon: "\u{1F195}", label: "New in the latest refresh" }, ...badges]);
+  assert.deepEqual(reviewBadges(pr, false), badges);
+});
