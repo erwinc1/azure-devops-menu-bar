@@ -97,7 +97,7 @@ test("shared async hook preserves cached menu data and background versus manual 
     mode: "background",
     cached,
     refresh: async (_folder, _prefs, scheduled, options) => {
-      calls.push({ scheduled, source: options.preferenceSource });
+      calls.push({ scheduled, reuse: options.reuseOverlappingRefresh });
       return { snapshot };
     },
   });
@@ -106,8 +106,8 @@ test("shared async hook preserves cached menu data and background versus manual 
   assert.equal(harness.render().snapshot, snapshot);
   await harness.render().run();
   assert.deepEqual(calls, [
-    { scheduled: true, source: "menu" },
-    { scheduled: false, source: "menu" },
+    { scheduled: true, reuse: true },
+    { scheduled: false, reuse: true },
   ]);
 });
 
@@ -120,7 +120,7 @@ test("views retain progressive cached results and do not start a second concurre
     refresh: (_folder, _prefs, scheduled, options) => {
       calls++;
       assert.equal(scheduled, false);
-      assert.equal(options.preferenceSource, "view");
+      assert.equal(options.reuseOverlappingRefresh, false);
       options.onCached(cached);
       return new Promise((resolve) => (finish = resolve));
     },

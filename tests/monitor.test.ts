@@ -276,7 +276,7 @@ test("opening the menu fetches even when the last snapshot is fresh", async (t) 
   assert.deepEqual(readCachedSnapshot(folder, prefs), {});
   assert.deepEqual(await readdir(folder), []);
   const run = (elapsed: number, scheduled: boolean) =>
-    refresh(folder, prefs, scheduled, { fetch: fetcher, clock: () => now + elapsed, preferenceSource: "menu" });
+    refresh(folder, prefs, scheduled, { fetch: fetcher, clock: () => now + elapsed, reuseOverlappingRefresh: true });
   const first = await run(0, false);
   assert.equal(first.snapshot?.updated, now);
   assert.deepEqual(readCachedSnapshot(folder, prefs), { snapshot: first.snapshot });
@@ -388,28 +388,30 @@ test("PR-only projects add group-assigned reviews but never pipelines or direct-
     }
     return fetcher(resource, init);
   };
-  assert.ok(
-    (await refresh(folder, prefs, false, { fetch: fetchExtra, clock: () => now, preferenceSource: "view" })).snapshot,
-  );
+  assert.ok((await refresh(folder, prefs, false, { fetch: fetchExtra, clock: () => now })).snapshot);
   const configured = { ...prefs, prOnlyProjects: "Extra Project, Missing Project" };
   assert.equal(readCachedSnapshot(folder, configured).snapshot, undefined);
   const paused = pauseFetch(fetchExtra);
   const opening = refresh(folder, prefs, false, {
     fetch: paused.fetcher,
     clock: () => now + 500,
-    preferenceSource: "menu",
+    reuseOverlappingRefresh: true,
   });
   await paused.entered;
   const configuring = refresh(folder, configured, false, {
     fetch: fetchExtra,
     clock: () => now + 1_000,
-    preferenceSource: "view",
   });
   paused.release();
   assert.equal((await opening).problem, undefined);
   const result = await configuring;
   assert.equal(result.problem, undefined);
   assert.ok(result.snapshot);
+  const clearedPrefs = { ...prefs, prOnlyProjects: "" };
+  assert.deepEqual(
+    readCachedSnapshot(folder, clearedPrefs).snapshot?.reviews.map(({ key }) => key),
+    ["repo-1:1"],
+  );
   assert.deepEqual(
     result.snapshot.reviews.map(({ key }) => key),
     ["repo-1:1", "repo-2:2", "repo-3:3", "repo-5:5"],
@@ -433,29 +435,25 @@ test("PR-only projects add group-assigned reviews but never pipelines or direct-
   assert.ok(extras.every((url) => url.pathname.endsWith("/_apis/git/pullrequests")));
   assert.ok(result.snapshot.rows.some((row) => row.url.includes("/Test%20Project/_build")));
   assert.ok(result.snapshot.notes.some((note) => note.includes('PR-only project "Missing Project" is unavailable')));
-  assert.deepEqual(
-    readCachedSnapshot(folder, prefs).snapshot?.reviews.map(({ key }) => key),
-    ["repo-1:1"],
-  );
-  const menu = readCachedSnapshot(folder, prefs, "menu");
+  const menu = readCachedSnapshot(folder, configured);
   assert.equal(menu.snapshot?.updated, now + 1_000);
   assert.deepEqual(
     menu.snapshot?.reviews.map(({ key }) => key),
     ["repo-1:1", "repo-2:2", "repo-3:3", "repo-5:5"],
   );
-  assert.equal(readCachedSnapshot(folder, { ...prefs, pat: "different PAT" }, "menu").snapshot, undefined);
-  assert.equal(readCachedSnapshot(folder, { ...prefs, project: "Other Project" }, "menu").snapshot, undefined);
-  const scheduled = await refresh(folder, prefs, true, {
+  assert.equal(readCachedSnapshot(folder, { ...configured, pat: "different PAT" }).snapshot, undefined);
+  assert.equal(readCachedSnapshot(folder, { ...configured, project: "Other Project" }).snapshot, undefined);
+  const scheduled = await refresh(folder, configured, true, {
     fetch: () => assert.fail("a fresh snapshot should not be fetched again"),
     clock: () => now + 2_000,
-    preferenceSource: "menu",
+    reuseOverlappingRefresh: true,
   });
   assert.deepEqual(scheduled, menu);
   approvedPrPolicy = "approved";
-  const later = await refresh(folder, prefs, true, {
+  const later = await refresh(folder, configured, true, {
     fetch: fetchExtra,
     clock: () => now + 601_000,
-    preferenceSource: "menu",
+    reuseOverlappingRefresh: true,
   });
   assert.equal(later.snapshot?.updated, now + 601_000);
   assert.equal(later.snapshot?.reviews.find(({ key }) => key === "repo-5:5")?.requiredChecks, "no-failures");
@@ -463,31 +461,34 @@ test("PR-only projects add group-assigned reviews but never pipelines or direct-
     later.snapshot?.reviews.map(({ key }) => key),
     menu.snapshot?.reviews.map(({ key }) => key),
   );
-  const manualRun = (elapsed: number, freshPrefs: Prefs) =>
+  const openMenu = (elapsed: number, freshPrefs: Prefs) =>
     refresh(folder, freshPrefs, false, {
       fetch: fetchExtra,
       clock: () => now + elapsed,
-      preferenceSource: "view",
+      reuseOverlappingRefresh: true,
     });
-  const cleared = await manualRun(602_000, { ...prefs, prOnlyProjects: "" });
+  const extraRequests = extras.length;
+  const cleared = await openMenu(602_000, clearedPrefs);
   assert.equal(cleared.snapshot?.updated, now + 602_000);
   assert.deepEqual(
-    readCachedSnapshot(folder, configured, "menu").snapshot?.reviews.map(({ key }) => key),
+    cleared.snapshot?.reviews.map(({ key }) => key),
     ["repo-1:1"],
   );
-  const restored = await manualRun(603_000, configured);
+  assert.equal(extras.length, extraRequests);
+  const restored = await openMenu(603_000, configured);
   assert.equal(restored.snapshot?.updated, now + 603_000);
   assert.deepEqual(
-    readCachedSnapshot(folder, prefs, "menu").snapshot?.reviews.map(({ key }) => key),
+    restored.snapshot?.reviews.map(({ key }) => key),
     menu.snapshot?.reviews.map(({ key }) => key),
   );
+  assert.ok(extras.length > extraRequests);
   assert.deepEqual(
-    await refresh(folder, prefs, true, {
-      fetch: () => assert.fail("the manual refresh already fetched the new scope"),
+    await refresh(folder, configured, true, {
+      fetch: () => assert.fail("opening the menu already fetched the new scope"),
       clock: () => now + 604_000,
-      preferenceSource: "menu",
+      reuseOverlappingRefresh: true,
     }),
-    readCachedSnapshot(folder, prefs, "menu"),
+    readCachedSnapshot(folder, configured),
   );
 });
 
@@ -516,7 +517,7 @@ test("opening the menu hides approvals from an old project-wide snapshot and ref
   const result = await refresh(folder, prefs, false, {
     fetch: fetcher,
     clock: () => now + 20_000,
-    preferenceSource: "menu",
+    reuseOverlappingRefresh: true,
   });
   assert.equal(result.snapshot?.approvalQueueVersion, 2);
   assert.ok(calls.length > 0);
@@ -602,7 +603,6 @@ test("menu opens reuse the overlapping refresh instead of polling again or repor
   const first = refresh(folder, prefs, false, {
     fetch: paused.fetcher,
     clock: () => time,
-    preferenceSource: "view",
   });
   await paused.entered;
   time = now + 1_000;
@@ -612,7 +612,7 @@ test("menu opens reuse the overlapping refresh instead of polling again or repor
       fetch: () => assert.fail("the menu should reuse the winning refresh"),
       clock: () => time,
       onCached: (snapshot) => published.push(snapshot),
-      preferenceSource: "menu",
+      reuseOverlappingRefresh: true,
     });
   const opening = [openMenu(), openMenu()];
   time = now + 2_000;
@@ -624,7 +624,7 @@ test("menu opens reuse the overlapping refresh instead of polling again or repor
     ["failed"],
   );
   assert.deepEqual(published, [baseline.snapshot, baseline.snapshot]);
-  const committed = readCachedSnapshot(folder, prefs, "menu");
+  const committed = readCachedSnapshot(folder, prefs);
   assert.equal(committed.snapshot?.updated, winner.snapshot.updated);
   assert.deepEqual(await Promise.all(opening), [committed, committed]);
 });
