@@ -47,7 +47,6 @@ export function useMonitor(mode: "view" | "menu" | "background" = "view") {
           {
             onCached: (snapshot) => setResult({ snapshot }),
             preferenceSource: mode === "view" ? "view" : "menu",
-            respectInterval: automatic && mode === "menu",
           },
         );
         setResult(next);
@@ -77,8 +76,24 @@ export type Filters = Record<string, string>;
 export type Facet = { key: string; title: string; values: string[] };
 const displayCache = new Cache();
 const reviewVisibilityFilters = [
-  { key: "includeDrafts", label: "Draft Pull Requests", cacheKey: "include-draft-pull-requests" },
-  { key: "includeApproved", label: "Pull Requests I Approved", cacheKey: "include-approved-pull-requests" },
+  {
+    key: "includeDrafts",
+    label: "Draft Pull Requests",
+    cacheKey: "include-draft-pull-requests",
+    showWhenEnabled: true,
+  },
+  {
+    key: "includeApproved",
+    label: "Pull Requests I Approved",
+    cacheKey: "include-approved-pull-requests",
+    showWhenEnabled: true,
+  },
+  {
+    key: "hideFailedChecks",
+    label: "Pull Requests with Failed Required Checks",
+    cacheKey: "hide-failed-required-checks",
+    showWhenEnabled: false,
+  },
 ] as const;
 
 export function useReviewVisibility(readiness?: string, clearReadiness?: () => void) {
@@ -91,9 +106,9 @@ export function useReviewVisibility(readiness?: string, clearReadiness?: () => v
     ...saved,
     includeDrafts: readiness ? readiness === "Draft" : saved.includeDrafts,
   };
-  const toggles = reviewVisibilityFilters.map(({ key, label, cacheKey }) => ({
+  const toggles = reviewVisibilityFilters.map(({ key, label, cacheKey, showWhenEnabled }) => ({
     key,
-    title: `${visibility[key] ? "Hide" : "Show"} ${label}`,
+    title: `${Boolean(visibility[key]) === showWhenEnabled ? "Hide" : "Show"} ${label}`,
     onAction: () => {
       const next = !visibility[key];
       displayCache.set(cacheKey, String(next));
@@ -197,21 +212,6 @@ export function statusIcon(row: PipelineRow) {
   if (row.state === "Succeeded") return Icon.CheckCircle;
   if (row.state === "Canceled") return Icon.XMarkCircle;
   return row.kind === "Pipeline" ? Icon.List : Icon.Clock;
-}
-
-export function voteName(vote: number) {
-  switch (vote) {
-    case 10:
-      return "Approved";
-    case 5:
-      return "Approved With Suggestions";
-    case -5:
-      return "Waiting for Author";
-    case -10:
-      return "Rejected";
-    default:
-      return "No Vote";
-  }
 }
 
 export const branchName = (value?: string) => value?.replace(/^refs\/heads\//u, "") ?? "";

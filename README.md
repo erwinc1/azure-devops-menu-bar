@@ -29,14 +29,17 @@ Create a [personal access token](https://learn.microsoft.com/en-us/azure/devops/
 
 To see PRs from other projects, enter comma-separated names or GUIDs in **PR-Only Projects**. They must be in the same organization or collection. An extra project's PR only appears if one of your groups is a required or optional reviewer. Direct-only assignments still appear in the main project. Pipelines and approvals come only from the main project.
 
-After changing or clearing **PR-Only Projects**, click **Refresh Now** to apply the change to the menu.
+After changing or clearing **PR-Only Projects**, open **Browse Pull Requests** once to sync the setting to the menu.
 
 ## Use
 
 - The menu-bar badge shows the number of visible PRs and pipeline approvals or requests. PRs are grouped by repository.
+- Icons after each PR title show the votes on your direct and group review assignments, without repeating the same vote state.
+- A warning icon means an enabled, required Azure DevOps branch policy failed, even if you approved the PR. Optional or pending checks don't trigger the warning.
 - **Filters** can show drafts or PRs you already approved. Both are hidden by default. A group approval is not treated as your personal vote.
+- **Filters → Hide Pull Requests with Failed Required Checks** is off by default. It hides only confirmed failures; PRs whose checks could not be read stay visible.
 - **Browse Pull Requests** and **Browse Pipelines** open searchable views. Pipeline approvals link to the run that needs attention.
-- Background refresh defaults to ten minutes. Choose **1**, **5**, **10**, **20**, **30**, or **60 minutes** in Extension Preferences. Raycast schedules refreshes approximately. **Refresh Now** bypasses the interval without opening a window. The badge keeps showing the last synced counts until Raycast redraws it. Reopen the menu if it hasn't updated yet.
+- Background refresh defaults to ten minutes. Choose **1**, **5**, **10**, **20**, **30**, or **60 minutes** in Extension Preferences. Raycast schedules refreshes approximately. Opening the menu starts a fresh sync without waiting for the interval. The header shows **Syncing...** while the last synced counts stay visible.
 - New review assignments and pipeline events can show a brief Raycast alert. Creating a PR does not trigger an alert by itself.
 
 If a refresh fails, use **Copy Refresh Error**. Remove internal project details before sharing it. If a PR is missing, check that it is active and assigned to you or one of your groups.

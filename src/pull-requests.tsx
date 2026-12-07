@@ -1,7 +1,8 @@
 import { Action, ActionPanel, getPreferenceValues, Icon, List } from "@raycast/api";
 import { useEffect, useRef, useState } from "react";
-import { groupReviewsByRepository, matchesReviewVisibility } from "./azure/reviews.ts";
+import { groupReviewsByRepository, matchesReviewVisibility, requiredChecksUnavailable } from "./azure/reviews.ts";
 import type { Prefs } from "./config.ts";
+import { reviewBadges, voteState } from "./review-votes.ts";
 import {
   ageFacet,
   branchName,
@@ -14,7 +15,6 @@ import {
   useFilters,
   useMonitor,
   useReviewVisibility,
-  voteName,
 } from "./ui.tsx";
 
 export default function PullRequests() {
@@ -37,7 +37,7 @@ export default function PullRequests() {
     { key: "repo", title: "Repository", values: distinct(reviews.map((pr) => pr.repository)) },
     { key: "requirement", title: "Reviewer Requirement", values: ["Required", "Optional"] },
     { key: "assignment", title: "Assignment", values: ["Direct", "Group"] },
-    { key: "vote", title: "Review Vote", values: [-10, -5, 0, 5, 10].map(voteName) },
+    { key: "vote", title: "Review Vote", values: [-10, -5, 0, 5, 10].map((vote) => voteState(vote).label) },
     { key: "draft", title: "Readiness", values: ["Draft", "Ready"] },
     ageFacet,
   ];
@@ -51,7 +51,7 @@ export default function PullRequests() {
         (a) =>
           (!filters.requirement || (a.required ? "Required" : "Optional") === filters.requirement) &&
           (!filters.assignment || (a.kind === "direct" ? "Direct" : "Group") === filters.assignment) &&
-          (!filters.vote || voteName(a.vote) === filters.vote),
+          (!filters.vote || voteState(a.vote).label === filters.vote),
       ) &&
       matchesSearch(search, pr.title, pr.repository, pr.source, pr.target, pr.author, reviewLabel(pr)),
   );
@@ -93,6 +93,11 @@ export default function PullRequests() {
           />
         </List.Section>
       )}
+      {snapshot?.notes.includes(requiredChecksUnavailable) && (
+        <List.Section title="Required PR Checks">
+          <List.Item title={requiredChecksUnavailable} icon={Icon.Info} actions={<ActionPanel>{core}</ActionPanel>} />
+        </List.Section>
+      )}
       {groupReviewsByRepository(rows).map((repository) => (
         <List.Section key={repository.id} title={repository.name} subtitle={`${repository.reviews.length}`}>
           {repository.reviews.map((pr) => (
@@ -101,10 +106,7 @@ export default function PullRequests() {
               title={pr.title}
               icon={Icon.Code}
               accessories={[
-                {
-                  text: reviewLabel(pr),
-                  tooltip: pr.assignments.map((a) => `${a.name ?? a.kind}: ${voteName(a.vote)}`).join("; "),
-                },
+                ...reviewBadges(pr).map(({ icon, label }) => ({ text: icon, tooltip: label })),
                 { tag: pr.draft ? "Draft" : "Ready", tooltip: `${branchName(pr.source)} → ${branchName(pr.target)}` },
               ]}
               actions={

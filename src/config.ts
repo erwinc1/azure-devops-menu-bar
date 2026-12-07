@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 export const families = [
   "connection",
   "git",
+  "policy",
   "identity",
   "graph",
   "build",

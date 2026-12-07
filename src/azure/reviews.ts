@@ -163,7 +163,11 @@ export interface Memberships {
 }
 
 const reviewer = ref.extend({ vote: z.number().optional(), isRequired: z.boolean().optional() });
-const repository = z.object({ id: z.string(), name: z.string() });
+const repository = z.object({
+  id: z.string(),
+  name: z.string(),
+  project: z.object({ id: z.guid() }).nullish().catch(undefined),
+});
 export const pullRequest = z.object({
   pullRequestId: z.number().int(),
   title: z.string(),
@@ -197,11 +201,14 @@ export interface Review {
   draft: boolean;
   assignments: Assignment[];
   url: string;
+  policyTarget?: { projectId: string; pullRequestId: number };
+  requiredChecks?: "failed" | "no-failures" | "unavailable";
 }
 
 export interface ReviewVisibility {
   includeDrafts?: boolean;
   includeApproved?: boolean;
+  hideFailedChecks?: boolean;
 }
 
 export function groupReviewsByRepository(reviews: readonly Review[]) {
@@ -218,8 +225,53 @@ export function groupReviewsByRepository(reviews: readonly Review[]) {
 const personallyApproved = (assignment: Assignment) => assignment.kind === "direct" && assignment.vote >= 5;
 export const needsReview = (pr: Review) => !pr.assignments.some(personallyApproved);
 
-export function matchesReviewVisibility(pr: Review, { includeDrafts, includeApproved }: ReviewVisibility = {}) {
-  return (includeDrafts || !pr.draft) && (includeApproved || needsReview(pr));
+export function matchesReviewVisibility(
+  pr: Review,
+  { includeDrafts, includeApproved, hideFailedChecks }: ReviewVisibility = {},
+) {
+  return (
+    (includeDrafts || !pr.draft) &&
+    (includeApproved || needsReview(pr)) &&
+    (!hideFailedChecks || pr.requiredChecks !== "failed")
+  );
+}
+
+const policyEvaluation = z.object({
+  status: z.string(),
+  configuration: z.object({
+    isBlocking: z.boolean(),
+    isEnabled: z.boolean(),
+    isDeleted: z.boolean().optional(),
+  }),
+});
+
+export const requiredChecksUnavailable = "Required PR checks could not be read for some pull requests.";
+
+export async function withRequiredChecks(api: Azure, reviews: readonly Review[], signal: AbortSignal) {
+  let rateLimited = false;
+  return mapBounded(reviews, async (pr): Promise<Review> => {
+    if (!pr.policyTarget || signal.aborted || rateLimited) return { ...pr, requiredChecks: "unavailable" };
+    const { projectId, pullRequestId } = pr.policyTarget;
+    try {
+      const policies = await api.list("policy", "policy/evaluations", policyEvaluation, {
+        project: projectId,
+        preview: 1,
+        query: { artifactId: `vstfs:///CodeReview/CodeReviewId/${projectId}/${pullRequestId}` },
+      });
+      const failed = policies.some(
+        ({ status, configuration }) =>
+          configuration.isBlocking &&
+          configuration.isEnabled &&
+          !configuration.isDeleted &&
+          ["rejected", "broken"].includes(status.toLowerCase()),
+      );
+      return { ...pr, requiredChecks: failed ? "failed" : "no-failures" };
+    } catch (error) {
+      if (!(error instanceof ApiError)) throw error;
+      if (error.status === 429) rateLimited = true;
+      return { ...pr, requiredChecks: "unavailable" };
+    }
+  });
 }
 
 export function matchReviews(candidates: z.infer<typeof pullRequest>[], membership: Memberships, projectRoot: string) {
@@ -254,6 +306,8 @@ export function matchReviews(candidates: z.infer<typeof pullRequest>[], membersh
     if (!assignments.length) continue;
     const key = `${normalizeId(pr.repository.id)}:${pr.pullRequestId}`;
     const previous = output.get(key);
+    const projectId = pr.repository.project?.id;
+    const policyTarget = projectId ? { projectId, pullRequestId: pr.pullRequestId } : previous?.policyTarget;
     const unique = new Map<string, Assignment>();
     for (const entry of [...(previous?.assignments ?? []), ...assignments]) {
       const assignmentKey = `${entry.kind}:${entry.key}`;
@@ -273,6 +327,7 @@ export function matchReviews(candidates: z.infer<typeof pullRequest>[], membersh
       draft: pr.isDraft ?? false,
       assignments: [...unique.values()],
       url: `${projectRoot}/_git/${segment(pr.repository.id)}/pullrequest/${pr.pullRequestId}`,
+      ...(policyTarget && { policyTarget }),
     });
   }
   return [...output.values()].sort((a, b) => Date.parse(b.date) - Date.parse(a.date));

@@ -19,9 +19,9 @@ For a Services URL such as `https://dev.azure.com/contoso/Platform%20Tools`, sel
 
 Paste a short-lived PAT into Raycast's **Personal Access Token** password field only. Use **Code (Read)**, **Identity (Read)**, and **Build (Read)**; add **Release (Read)** only to test classic releases. Leave **Preferred Repository** and **REST API Version Overrides** blank for the first test.
 
-1. Launch **Azure DevOps Menu Bar**, choose **Refresh Now**, and wait for a **Synced** timestamp. The first sync should not show a notification.
+1. Launch **Azure DevOps Menu Bar**, open the menu, and wait for a **Synced** timestamp. The first sync should not show a notification.
 2. Compare a known active reviewer assignment in **Pull Requests** and a known run in **Pipelines** with Azure DevOps. Verify that opening an actionable item takes you to Azure DevOps without making a change.
-3. In a test project, add a new reviewer assignment, refresh, and check that the HUD appears once. Refresh again to check deduplication.
+3. In a test project, add a new reviewer assignment, open the menu to sync, and check that the HUD appears once. Reopen the menu to check deduplication.
 
 For screenshots or UI-only development without a PAT, use the [isolated demo](metadata/README.md).
 

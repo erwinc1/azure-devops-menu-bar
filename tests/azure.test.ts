@@ -341,6 +341,20 @@ test("drafts and personal approvals are hidden by default and can be included in
   assert.deepEqual(ids({ includeDrafts: true, includeApproved: true }), [31, 32, 33, 34, 35]);
 });
 
+test("hiding failed required checks is opt-in and only hides confirmed failures", () => {
+  const [review] = matchReviews([{ ...candidate, reviewers: [{ id: guid }] }], viewer, configure(prefs).projectRoot);
+  const failed = { ...review, requiredChecks: "failed" as const };
+  assert.equal(matchesReviewVisibility(failed), true);
+  assert.equal(matchesReviewVisibility(failed, { hideFailedChecks: false }), true);
+  assert.equal(matchesReviewVisibility(failed, { hideFailedChecks: true }), false);
+  for (const requiredChecks of ["no-failures", "unavailable", undefined] as const) {
+    assert.equal(matchesReviewVisibility({ ...review, requiredChecks }, { hideFailedChecks: true }), true);
+  }
+  const approved = { ...failed, assignments: review.assignments.map((assignment) => ({ ...assignment, vote: 10 })) };
+  assert.equal(matchesReviewVisibility(approved, { includeApproved: true }), true);
+  assert.equal(matchesReviewVisibility(approved, { includeApproved: true, hideFailedChecks: true }), false);
+});
+
 test("direct/group required and optional assignments, votes, deduplication, and author-only exclusion", () => {
   const result = matchReviews(
     [

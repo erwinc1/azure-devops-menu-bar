@@ -8,7 +8,9 @@ import {
   memberships,
   needsReview,
   normalizeId,
+  requiredChecksUnavailable,
   reviews,
+  withRequiredChecks,
   type Memberships,
   type Review,
 } from "./azure/reviews.ts";
@@ -240,7 +242,6 @@ export async function refresh(
     fetch?: typeof fetch;
     clock?: () => number;
     onCached?: (snapshot: Snapshot | undefined) => void;
-    respectInterval?: boolean;
     preferenceSource?: PreferenceSource;
   } = {},
 ): Promise<Result> {
@@ -272,9 +273,10 @@ export async function refresh(
     const start = clock();
     const elapsed = start - (cached?.refreshStarted ?? cached?.snapshot.updated ?? 0);
     if (
-      (scheduled || options.respectInterval) &&
+      scheduled &&
       cached?.includesApprovedReviews &&
       cached.snapshot.approvalQueueVersion === approvalQueueVersion &&
+      cached.snapshot.reviews.every((pr) => pr.requiredChecks !== undefined) &&
       elapsed >= 0 &&
       elapsed < config.refreshMs
     )
@@ -323,11 +325,21 @@ export async function refresh(
       scheduled && cached && prior?.snapshot.release === "unavailable" && sinceProbe >= 0 && sinceProbe < 86_400_000,
     );
     const pipelineData = await pipelines(api, start, skipRelease, groupData);
+    const checksDeadline = AbortSignal.timeout(12_000);
+    const reviewRows = await withRequiredChecks(
+      new Azure(config, pat, { fetch: options.fetch, signal: checksDeadline }),
+      [...reviewData.values()],
+      checksDeadline,
+    );
     const snapshot: Snapshot = {
       ...pipelineData,
-      notes: [...pipelineData.notes, ...extraReviews.flatMap(({ note }) => (note ? [note] : []))],
+      notes: [
+        ...pipelineData.notes,
+        ...extraReviews.flatMap(({ note }) => (note ? [note] : [])),
+        ...(reviewRows.some((pr) => pr.requiredChecks === "unavailable") ? [requiredChecksUnavailable] : []),
+      ],
       updated: clock(),
-      reviews: [...reviewData.values()].sort((a, b) => Date.parse(b.date) - Date.parse(a.date)),
+      reviews: reviewRows.sort((a, b) => Date.parse(b.date) - Date.parse(a.date)),
       projectUrl: config.projectRoot,
       approvalQueueVersion,
     };

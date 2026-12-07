@@ -42,12 +42,6 @@
       "subtitle": "Azure DevOps",
       "description": "Browse pipeline definitions, runs, approvals, and other requests.",
       "mode": "view"
-    },
-    {
-      "name": "refresh-now",
-      "title": "Refresh Azure DevOps",
-      "description": "Refresh the Azure DevOps menu bar without opening a window.",
-      "mode": "no-view"
     }
   ],
   "preferences": [
