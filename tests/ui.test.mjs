@@ -3,12 +3,14 @@ import { readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { test } from "node:test";
 import { runInNewContext } from "node:vm";
+import { setImmediate } from "node:timers/promises";
 import ts from "typescript";
 import { groupReviewsByRepository, matchesReviewVisibility } from "../src/azure/reviews.ts";
 import { newReviewBadge, reviewBadges } from "../src/review-votes.ts";
+import { expireNewReviews } from "../src/monitor.ts";
 
 const require = createRequire(import.meta.url);
-async function load(path, stubs) {
+async function load(path, stubs, globals = {}) {
   const source = await readFile(new URL(`../src/${path}`, import.meta.url), "utf8");
   const { outputText } = ts.transpileModule(source, {
     compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX },
@@ -16,6 +18,7 @@ async function load(path, stubs) {
   const exports = {};
   runInNewContext(outputText, {
     exports,
+    ...globals,
     require: (name) => {
       if (Object.hasOwn(stubs, name)) return stubs[name];
       if (name === "react/jsx-runtime") return require(name);
@@ -43,51 +46,104 @@ test("event alerts use a toast in views and HUDs outside views", async () => {
   ]);
 });
 
-async function monitorHarness({ mode = "view", cached, refresh, notify = async () => {}, demo } = {}) {
+test("pipeline alerts include every pipeline/run name and actual status in both toasts and HUDs", async () => {
+  const calls = [];
+  const { notify } = await load("refresh-feedback.ts", {
+    "@raycast/api": {
+      Toast: { Style: { Success: "success" } },
+      showToast: async (options) => calls.push(options.message),
+      showHUD: async (title) => calls.push(title),
+    },
+  });
+  const events = [
+    { kind: "failed", detail: "Deploy #42 (Partially Succeeded)" },
+    { kind: "failed", detail: "Build #7 (Failed)" },
+    { kind: "approval", detail: "Release: Release-2 / Production (Approval Requested)" },
+    { kind: "direct" },
+  ];
+  const summary =
+    "2 failure: Deploy #42 (Partially Succeeded); Build #7 (Failed), 1 approval: Release: Release-2 / Production (Approval Requested), 1 direct review";
+  for (const mode of ["view", "menu", "background"]) await notify(events, mode);
+  assert.deepEqual(calls, [summary, `Azure DevOps: ${summary}`, `Azure DevOps: ${summary}`]);
+});
+
+async function monitorHarness({
+  mode = "view",
+  cached,
+  refresh,
+  notify = async () => {},
+  demo,
+  acknowledge = async () => ({}),
+  open = async () => {},
+  failure = async () => {},
+  clock = Date.now,
+} = {}) {
   const cells = [];
+  const effects = [];
+  const timers = [];
   let cursor = 0;
   let execute;
-  const { useMonitor } = await load("ui.tsx", {
-    "@raycast/api": {
-      Cache: class {},
-      environment: { isDevelopment: Boolean(demo), supportPath: "/synthetic-monitor" },
-      getPreferenceValues: () => ({ organization: "example" }),
-    },
-    "@raycast/utils": {
-      usePromise: (fn, args, options) => {
-        execute = async () => {
-          const result = await fn(...args);
-          options.onData(result);
-          return result;
-        };
-        return { isLoading: true, revalidate: () => execute() };
+  const { useMonitor } = await load(
+    "ui.tsx",
+    {
+      "@raycast/api": {
+        Cache: class {},
+        environment: { isDevelopment: Boolean(demo), supportPath: "/synthetic-monitor" },
+        getPreferenceValues: () => ({ organization: "example" }),
+        open,
       },
-    },
-    react: {
-      useState: (initial) => {
-        const index = cursor++;
-        if (!(index in cells)) cells[index] = typeof initial === "function" ? initial() : initial;
-        return [cells[index], (value) => (cells[index] = value)];
+      "@raycast/utils": {
+        showFailureToast: failure,
+        usePromise: (fn, args, options) => {
+          execute = async () => {
+            const result = await fn(...args);
+            options.onData(result);
+            return result;
+          };
+          return { isLoading: true, revalidate: () => execute() };
+        },
       },
-      useRef: (initial) => {
-        const index = cursor++;
-        cells[index] ??= { current: initial };
-        return cells[index];
+      react: {
+        useState: (initial) => {
+          const index = cursor++;
+          if (!(index in cells)) cells[index] = typeof initial === "function" ? initial() : initial;
+          return [cells[index], (value) => (cells[index] = typeof value === "function" ? value(cells[index]) : value)];
+        },
+        useRef: (initial) => {
+          const index = cursor++;
+          cells[index] ??= { current: initial };
+          return cells[index];
+        },
+        useCallback: (fn) => fn,
+        useEffect: (fn) => effects.push(fn),
       },
-      useCallback: (fn) => fn,
+      "./azure/pipelines.ts": {},
+      "./azure/reviews.ts": {},
+      "./demo.ts": { demoSnapshot: demo },
+      "./monitor.ts": {
+        readCachedSnapshot: () => ({ snapshot: cached }),
+        refresh,
+        acknowledgeNewReviews: acknowledge,
+        expireNewReviews: (snapshot) => expireNewReviews(snapshot, clock()),
+      },
+      "./refresh-feedback.ts": { notify },
     },
-    "./azure/pipelines.ts": {},
-    "./azure/reviews.ts": {},
-    "./demo.ts": { demoSnapshot: demo },
-    "./monitor.ts": { readCachedSnapshot: () => ({ snapshot: cached }), refresh },
-    "./refresh-feedback.ts": { notify },
-  });
+    {
+      Date: class extends Date {
+        static now = clock;
+      },
+      setTimeout: (callback, delay) => timers.push({ callback, delay }),
+      clearTimeout: () => {},
+    },
+  );
   return {
     render() {
       cursor = 0;
       return useMonitor(mode);
     },
     execute: () => execute(),
+    effects,
+    timers,
   };
 }
 
@@ -170,6 +226,93 @@ test("isolated demo never refreshes Azure DevOps or sends notifications", async 
   assert.equal(harness.render().snapshot, demo);
 });
 
+test("only opening the menu observes badges, including PRs discovered by that refresh", async () => {
+  for (const mode of ["view", "menu", "background"]) {
+    let observed = 0;
+    const snapshot = { updated: 1, newReviewKeys: ["pr"] };
+    const harness = await monitorHarness({
+      mode,
+      cached: snapshot,
+      acknowledge: async () => {
+        observed++;
+        return { snapshot };
+      },
+      refresh: async (_folder, _prefs, _scheduled, options) => {
+        assert.equal(options.observeNewReviews, mode === "menu");
+        return { snapshot };
+      },
+    });
+    harness.render();
+    await harness.execute();
+    assert.equal(observed, mode === "menu" ? 1 : 0);
+  }
+});
+
+test("opening a PR clears NEW immediately, survives in-flight results, and persists the acknowledgement", async () => {
+  const snapshot = { updated: 1, newReviewKeys: ["pr", "other"] };
+  let save;
+  const saved = new Promise((resolve) => (save = resolve));
+  const opened = [];
+  const harness = await monitorHarness({
+    mode: "background",
+    cached: snapshot,
+    open: async (url) => opened.push(url),
+    acknowledge: async (_folder, _prefs, key) => {
+      assert.equal(key, "pr");
+      await saved;
+      return {};
+    },
+    refresh: async () => ({ snapshot }),
+  });
+  const opening = harness.render().openReview({ key: "pr", url: "https://example.test/pr" });
+  await setImmediate();
+  assert.deepEqual(opened, ["https://example.test/pr"]);
+  assert.deepEqual(harness.render().snapshot.newReviewKeys, ["other"]);
+  await harness.execute();
+  assert.deepEqual(harness.render().snapshot.newReviewKeys, ["other"]);
+  save();
+  await opening;
+});
+
+test("a failed browser open preserves NEW and badge-save failures are reported", async () => {
+  const snapshot = { updated: 1, newReviewKeys: ["pr"] };
+  const failures = [];
+  let rejectOpen = true;
+  const harness = await monitorHarness({
+    mode: "background",
+    cached: snapshot,
+    open: async () => {
+      if (rejectOpen) throw new Error("Browser unavailable");
+    },
+    acknowledge: async () => ({ problem: "State is busy" }),
+    failure: async (_error, options) => failures.push(options.title),
+  });
+  await harness.render().openReview({ key: "pr", url: "https://example.test/pr" });
+  assert.deepEqual(harness.render().snapshot.newReviewKeys, ["pr"]);
+  rejectOpen = false;
+  await harness.render().openReview({ key: "pr", url: "https://example.test/pr" });
+  assert.deepEqual(failures, ["Could Not Open Pull Request", "Could Not Save NEW Badge"]);
+});
+
+test("visible badges expire on a timer without a refresh and background runs do not keep a timer", async () => {
+  let time = 1_000;
+  const snapshot = { updated: 1, newReviewKeys: ["pr"], newReviewExpires: { pr: 301_000 } };
+  for (const mode of ["menu", "background"]) {
+    time = 1_000;
+    const harness = await monitorHarness({ mode, cached: snapshot, clock: () => time });
+    harness.render();
+    for (const effect of harness.effects) effect();
+    if (mode === "background") {
+      assert.equal(harness.timers.length, 0);
+    } else {
+      assert.equal(harness.timers[0].delay, 300_000);
+      time = 301_000;
+      harness.timers[0].callback();
+      assert.equal(harness.render().snapshot.newReviewKeys, undefined);
+    }
+  }
+});
+
 test("both menu browse actions report disabled-command launch failures", async () => {
   const launches = [];
   const failures = [];
@@ -208,6 +351,7 @@ test("both menu browse actions report disabled-command launch failures", async (
 });
 
 test("the menu marks repositories with visible new PRs and only the new PRs in each submenu", async () => {
+  const opened = [];
   const menu = Object.assign(() => {}, { Section: "section", Item: "item", Submenu: "submenu" });
   const review = (key, title, repository, draft = false) => ({
     key,
@@ -241,7 +385,7 @@ test("the menu marks repositories with visible new PRs and only the new PRs in e
     "./azure/reviews.ts": { groupReviewsByRepository, matchesReviewVisibility },
     "./review-votes.ts": { newReviewBadge, reviewBadges },
     "./ui.tsx": {
-      useMonitor: () => ({ snapshot }),
+      useMonitor: () => ({ snapshot, openReview: async (pr) => opened.push(pr.key) }),
       useReviewVisibility: () => ({ visibility: {}, toggles: [] }),
     },
   });
@@ -255,4 +399,37 @@ test("the menu marks repositories with visible new PRs and only the new PRs in e
     [`New PR ${newReviewBadge.icon}`, "Existing PR"],
   );
   assert.equal(repositories[0].props.children[0].props.tooltip, newReviewBadge.label);
+  await repositories[0].props.children[0].props.onAction();
+  assert.deepEqual(opened, ["new"]);
+});
+
+test("the PR list clears NEW after the built-in browser action opens the PR", async () => {
+  const pr = { key: "pr", title: "PR", repository: "Repo", repositoryId: "repo", assignments: [{ vote: 0 }] };
+  const opened = [];
+  const list = Object.assign(() => {}, { EmptyView: "empty", Section: "section", Item: "item" });
+  const { default: PullRequests } = await load("pull-requests.tsx", {
+    "@raycast/api": { Action: { OpenInBrowser: "browser" }, ActionPanel: "actions", Icon: {}, List: list },
+    react: { useEffect: () => {}, useRef: () => ({}), useState: () => ["", () => {}] },
+    "./azure/reviews.ts": { groupReviewsByRepository, matchesReviewVisibility },
+    "./review-votes.ts": { reviewBadges, voteState: () => ({}) },
+    "./ui.tsx": {
+      useFilters: () => ({ filters: {}, change: () => {} }),
+      useMonitor: () => ({
+        snapshot: { reviews: [pr], newReviewKeys: ["pr"], notes: [] },
+        markReviewOpened: async (key) => opened.push(key),
+      }),
+      useReviewVisibility: () => ({ visibility: {}, toggles: [] }),
+      distinct: (values) => [...new Set(values)],
+      matchesAge: () => true,
+      matchesSearch: () => true,
+      reviewLabel: () => "",
+      branchName: () => "",
+    },
+  });
+  const section = PullRequests().props.children[3][0];
+  const action = section.props.children[0].props.actions.props.children[0];
+  assert.equal(action.props.title, "Review in Azure DevOps");
+  assert.equal(action.type, "browser");
+  action.props.onOpen();
+  assert.deepEqual(opened, ["pr"]);
 });

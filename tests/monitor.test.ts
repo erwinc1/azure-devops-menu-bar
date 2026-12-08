@@ -6,7 +6,16 @@ import { test, type TestContext } from "node:test";
 import { setImmediate } from "node:timers/promises";
 import { matchesReviewVisibility, requiredChecksUnavailable } from "../src/azure/reviews.ts";
 import { configure, digest, type Prefs } from "../src/config.ts";
-import { eventsIn, readCachedSnapshot, refresh, Store, transitions, type Snapshot } from "../src/monitor.ts";
+import {
+  acknowledgeNewReviews,
+  eventsIn,
+  expireNewReviews,
+  readCachedSnapshot,
+  refresh,
+  Store,
+  transitions,
+  type Snapshot,
+} from "../src/monitor.ts";
 
 const prefs: Prefs = {
   platform: "services",
@@ -79,9 +88,28 @@ test("fingerprints exclude mutable titles, timestamps and result display strings
     ...withFailure,
     rows: withFailure.rows.map((row) => ({ ...row, title: "Renamed", date: finish, result: "failed" })),
   });
-  assert.deepEqual(a, b);
+  assert.deepEqual(
+    a.map((event) => event.fingerprint),
+    b.map((event) => event.fingerprint),
+  );
+  assert.equal(a[0].detail, "CI #2 (Failed)");
+  assert.equal(b[0].detail, "CI: Renamed (Failed)");
   const c = eventsIn({ ...withFailure, rows: withFailure.rows.map((row) => ({ ...row, event: "canceled" })) });
   assert.notEqual(a[0].fingerprint, c[0].fingerprint);
+});
+
+test("pipeline event details identify partially successful runs and classic release pipelines", () => {
+  const events = eventsIn({
+    ...withFailure,
+    rows: [
+      { ...withFailure.rows[0], state: "Partially Succeeded" },
+      { ...withFailure.rows[0], key: "release:3", pipeline: "Deploy Service", title: "Release-3 / Production" },
+    ],
+  });
+  assert.deepEqual(
+    events.map((event) => event.detail),
+    ["CI #2 (Partially Succeeded)", "Deploy Service: Release-3 / Production (Failed)"],
+  );
 });
 
 test("transitions ignore old terminal backfill and newly available optional capabilities", () => {
@@ -661,7 +689,7 @@ test("partial refreshes retain a complete baseline and do not mark events seen",
   assert.ok(!(await readFile(join(folder, "monitor-v1.sqlite"))).includes(prefs.pat));
 });
 
-test("PRs added in a successful refresh are new until the next successful refresh", async (t) => {
+test("NEW survives refreshes and time away, then expires five minutes after the menu is opened", async (t) => {
   const folder = await folderFor(t);
   const { fetcher, state } = mockAzure();
   const run = (time: number) => refresh(folder, prefs, false, { fetch: fetcher, clock: () => time });
@@ -681,10 +709,93 @@ test("PRs added in a successful refresh are new until the next successful refres
   assert.deepEqual(partial.snapshot?.newReviewKeys, newKeys);
 
   state.incomplete = false;
-  assert.deepEqual((await run(now + 3_000)).snapshot?.newReviewKeys, ["repo:4"]);
-  const refreshed = await run(now + 4_000);
+  assert.deepEqual((await run(now + 3_000)).snapshot?.newReviewKeys, [...newKeys, "repo:4"]);
+  const refreshed = await run(now + 2 * 60 * 60_000);
   assert.equal(refreshed.snapshot?.reviews.length, 4);
-  assert.equal(refreshed.snapshot.newReviewKeys, undefined);
+  assert.deepEqual(refreshed.snapshot.newReviewKeys, [...newKeys, "repo:4"]);
+
+  const openedAt = now + 2 * 60 * 60_000;
+  const observed = await acknowledgeNewReviews(folder, prefs, undefined, () => openedAt);
+  const expires = Object.fromEntries([...newKeys, "repo:4"].map((key) => [key, openedAt + 5 * 60_000]));
+  assert.deepEqual(observed.snapshot?.newReviewExpires, expires);
+  assert.deepEqual(
+    (await acknowledgeNewReviews(folder, prefs, undefined, () => openedAt + 60_000)).snapshot?.newReviewExpires,
+    expires,
+  );
+  assert.deepEqual((await run(openedAt + 60_000)).snapshot?.newReviewExpires, expires);
+  assert.deepEqual(readCachedSnapshot(folder, prefs, openedAt + 5 * 60_000 - 1).snapshot?.newReviewKeys, [
+    ...newKeys,
+    "repo:4",
+  ]);
+  assert.equal(readCachedSnapshot(folder, prefs, openedAt + 5 * 60_000).snapshot?.newReviewKeys, undefined);
+  state.incomplete = true;
+  const failed = await run(openedAt + 5 * 60_000);
+  assert.match(failed.problem ?? "", /HTTP 503/u);
+  assert.equal(failed.snapshot?.newReviewKeys, undefined);
+  state.incomplete = false;
+  assert.equal((await run(openedAt + 6 * 60_000)).snapshot?.newReviewKeys, undefined);
+});
+
+test("PRs arriving during a menu refresh get their own grace period; opening a PR clears only its badge", async (t) => {
+  const folder = await folderFor(t);
+  const { fetcher, state } = mockAzure();
+  state.reviewVote = 0;
+  await refresh(folder, prefs, false, { fetch: fetcher, clock: () => now });
+  state.reviewIds.push(2);
+  const first = await refresh(folder, prefs, false, {
+    fetch: fetcher,
+    clock: () => now + 1_000,
+    observeNewReviews: true,
+  });
+  assert.equal(first.snapshot?.newReviewExpires?.["repo:2"], now + 301_000);
+  state.reviewIds.push(3);
+  const second = await refresh(folder, prefs, false, {
+    fetch: fetcher,
+    clock: () => now + 61_000,
+    observeNewReviews: true,
+  });
+  assert.deepEqual(second.snapshot?.newReviewExpires, { "repo:2": now + 301_000, "repo:3": now + 361_000 });
+  const opened = await acknowledgeNewReviews(folder, prefs, "repo:2", () => now + 62_000);
+  assert.deepEqual(opened.snapshot?.newReviewKeys, ["repo:3"]);
+  assert.deepEqual(opened.snapshot?.newReviewExpires, { "repo:3": now + 361_000 });
+  const synced = await refresh(folder, prefs, false, { fetch: fetcher, clock: () => now + 63_000 });
+  assert.deepEqual(synced.snapshot?.newReviewKeys, ["repo:3"]);
+  state.reviewIds = [1, 2];
+  const removed = await refresh(folder, prefs, false, { fetch: fetcher, clock: () => now + 64_000 });
+  assert.equal(removed.snapshot?.newReviewKeys, undefined);
+  state.reviewIds.push(3);
+  const returned = await refresh(folder, prefs, false, { fetch: fetcher, clock: () => now + 65_000 });
+  assert.deepEqual(returned.snapshot?.newReviewKeys, ["repo:3"]);
+  assert.equal(returned.snapshot?.newReviewExpires?.["repo:3"], undefined);
+});
+
+test("badge acknowledgements wait for an overlapping refresh and cannot use different credentials", async (t) => {
+  const folder = await folderFor(t);
+  const { fetcher, state } = mockAzure();
+  state.reviewVote = 0;
+  await refresh(folder, prefs, false, { fetch: fetcher, clock: () => now });
+  state.reviewIds.push(2);
+  const paused = pauseFetch(fetcher);
+  const syncing = refresh(folder, prefs, false, { fetch: paused.fetcher, clock: () => now + 1_000 });
+  await paused.entered;
+  const opening = acknowledgeNewReviews(folder, prefs, "repo:2", () => now + 2_000);
+  paused.release();
+  assert.deepEqual((await syncing).snapshot?.newReviewKeys, ["repo:2"]);
+  assert.equal((await opening).snapshot?.newReviewKeys, undefined);
+  assert.equal(readCachedSnapshot(folder, prefs).snapshot?.newReviewKeys, undefined);
+  const changed = await acknowledgeNewReviews(folder, { ...prefs, pat: "other-fake-pat" });
+  assert.equal(changed.snapshot, undefined);
+});
+
+test("expiry only removes due badges and never mutates the saved snapshot", () => {
+  const snapshot = {
+    ...initial,
+    newReviewKeys: ["unseen", "expired", "remaining"],
+    newReviewExpires: { expired: now, remaining: now + 1 },
+  };
+  assert.deepEqual(expireNewReviews(snapshot, now).newReviewKeys, ["unseen", "remaining"]);
+  assert.deepEqual(expireNewReviews(snapshot, now).newReviewExpires, { remaining: now + 1 });
+  assert.deepEqual(snapshot.newReviewKeys, ["unseen", "expired", "remaining"]);
 });
 
 test("changed or rejected credentials never expose the prior credential's cached snapshot", async (t) => {
@@ -706,9 +817,11 @@ test("changed or rejected credentials never expose the prior credential's cached
 test("menu opens reuse the overlapping refresh instead of polling again or reporting a lock error", async (t) => {
   const folder = await folderFor(t);
   const { fetcher, state } = mockAzure();
+  state.reviewVote = 0;
   const baseline = await refresh(folder, prefs, false, { fetch: fetcher, clock: () => now });
   assert.ok(baseline.snapshot);
   state.failed = true;
+  state.reviewIds.push(2);
   const paused = pauseFetch(fetcher);
   let time = now + 500;
   const first = refresh(folder, prefs, false, {
@@ -724,6 +837,7 @@ test("menu opens reuse the overlapping refresh instead of polling again or repor
       clock: () => time,
       onCached: (snapshot) => published.push(snapshot),
       reuseOverlappingRefresh: true,
+      observeNewReviews: true,
     });
   const opening = [openMenu(), openMenu()];
   time = now + 2_000;
@@ -732,10 +846,12 @@ test("menu opens reuse the overlapping refresh instead of polling again or repor
   assert.ok(winner.snapshot);
   assert.deepEqual(
     winner.events?.map(({ kind }) => kind),
-    ["failed"],
+    ["direct", "failed"],
   );
   assert.deepEqual(published, [baseline.snapshot, baseline.snapshot]);
-  const committed = readCachedSnapshot(folder, prefs);
+  const results = await Promise.all(opening);
+  const committed = readCachedSnapshot(folder, prefs, time);
   assert.equal(committed.snapshot?.updated, winner.snapshot.updated);
-  assert.deepEqual(await Promise.all(opening), [committed, committed]);
+  assert.deepEqual(committed.snapshot?.newReviewExpires, { "repo:2": time + 300_000 });
+  assert.deepEqual(results, [committed, committed]);
 });

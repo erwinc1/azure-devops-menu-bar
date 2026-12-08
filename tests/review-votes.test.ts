@@ -43,6 +43,6 @@ test("a new PR badge appears alongside votes and checks", () => {
     requiredChecks: "failed" as const,
   };
   const badges = reviewBadges(pr);
-  assert.deepEqual(reviewBadges(pr, true), [{ icon: "\u{1F195}", label: "New in the latest refresh" }, ...badges]);
+  assert.deepEqual(reviewBadges(pr, true), [{ icon: "\u{1F195}", label: "New pull request" }, ...badges]);
   assert.deepEqual(reviewBadges(pr, false), badges);
 });
