@@ -10,6 +10,7 @@ export const demoSnapshot: Snapshot = {
   environments: "available",
   approvals: "available",
   notes: [],
+  newReviewKeys: ["relay:104"],
   reviews: [
     {
       key: "relay:104",
@@ -21,6 +22,7 @@ export const demoSnapshot: Snapshot = {
       author: "Casey Example",
       date: hoursAgo(2),
       draft: false,
+      requiredChecks: "failed",
       assignments: [{ key: "demo-user", kind: "direct", required: true, vote: 0 }],
       url: `${root}/_git/Relay/pullrequest/104`,
     },

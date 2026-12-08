@@ -14,7 +14,7 @@ test("Store export keeps runtime and user docs without source-repository tooling
     "src/menu-bar.tsx",
     "src/ui.tsx",
     "assets/icon.png",
-    "media/menu-bar.png",
+    "metadata/menu-bar.png",
     "README.md",
     "CHANGELOG.md",
     "help.md",
@@ -31,6 +31,7 @@ test("Store export keeps runtime and user docs without source-repository tooling
     ),
   );
   assert.deepEqual((await readdir(join(directory, "metadata"))).sort(), [
+    "menu-bar.png",
     "pipelines.png",
     "pull-requests.png",
     "setup.png",

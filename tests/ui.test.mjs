@@ -7,6 +7,7 @@ import { test } from "node:test";
 import { runInNewContext } from "node:vm";
 import { setImmediate } from "node:timers/promises";
 import ts from "typescript";
+import { demoSnapshot } from "../fixtures/demo.ts";
 import { groupReviewsByRepository, matchesReviewVisibility } from "../src/azure/reviews.ts";
 import { newReviewBadge, reviewBadges } from "../src/review-votes.ts";
 import { configure } from "../src/config.ts";
@@ -280,7 +281,7 @@ test("refresh results can revoke cached data and notification failures keep succ
 });
 
 test("isolated demo never refreshes Azure DevOps or sends notifications", async () => {
-  const demo = { updated: 1 };
+  const demo = demoSnapshot;
   const harness = await monitorHarness({
     demo,
     refresh: () => assert.fail("Demo must not access Azure DevOps"),
@@ -289,6 +290,12 @@ test("isolated demo never refreshes Azure DevOps or sends notifications", async 
   harness.render();
   await harness.execute();
   assert.equal(harness.render().snapshot, demo);
+  const newReview = demo.reviews.find((pr) => demo.newReviewKeys.includes(pr.key));
+  assert.ok(matchesReviewVisibility(newReview, {}));
+  assert.deepEqual(
+    reviewBadges(newReview, true).map((badge) => badge.label),
+    ["New pull request", "No Vote", "Required checks failed"],
+  );
 });
 
 test("only opening the menu observes badges, including PRs discovered by that refresh", async () => {

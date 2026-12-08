@@ -21,7 +21,7 @@ test("the Store check reports each missing artifact and unresolved author/owner"
     { ...metadata, githubOwner: "REPLACE_WITH_GITHUB_OWNER" },
     async (path) => (path.startsWith("assets/") ? pngHeader(512, 512) : Buffer.alloc(0)),
   );
-  assert.equal(problems.length, 5);
+  assert.equal(problems.length, metadata.screenshots.length + 2);
   assert.match(problems[0], /package.json.*author/u);
   assert.match(problems[1], /store.json.*githubOwner/u);
   assert.ok(problems.slice(2).every((p) => p.includes("Capture Window")));
@@ -33,7 +33,7 @@ test("Store visual metadata requires the advertised PNG dimensions", async () =>
   const read = async (path) => (path.startsWith("assets/") ? pngHeader(512, 512) : pngHeader(2000, 1250));
   assert.deepEqual(await storeProblems(ready, meta, read), []);
   const problems = await storeProblems(ready, meta, async () => pngHeader(800, 600));
-  assert.equal(problems.length, 4);
+  assert.equal(problems.length, metadata.screenshots.length + 1);
 });
 
 test("manifest exposes the scheduled macOS menu and browse views without a separate refresh command", () => {

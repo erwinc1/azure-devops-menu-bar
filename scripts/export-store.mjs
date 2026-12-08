@@ -22,7 +22,6 @@ export async function exportStore(destination) {
   for (const path of [
     "src",
     "assets",
-    "media",
     "README.md",
     "CHANGELOG.md",
     "PRIVACY.md",
