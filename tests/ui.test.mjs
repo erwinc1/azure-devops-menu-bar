@@ -1,13 +1,16 @@
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import { runInNewContext } from "node:vm";
 import { setImmediate } from "node:timers/promises";
 import ts from "typescript";
 import { groupReviewsByRepository, matchesReviewVisibility } from "../src/azure/reviews.ts";
 import { newReviewBadge, reviewBadges } from "../src/review-votes.ts";
-import { expireNewReviews } from "../src/monitor.ts";
+import { configure } from "../src/config.ts";
+import { acknowledgeNewReviews, expireNewReviews, readCachedSnapshot, refresh, Store } from "../src/monitor.ts";
 
 const require = createRequire(import.meta.url);
 async function load(path, stubs, globals = {}) {
@@ -65,6 +68,68 @@ test("pipeline alerts include every pipeline/run name and actual status in both 
     "2 failure: Deploy #42 (Partially Succeeded); Build #7 (Failed), 1 approval: Release: Release-2 / Production (Approval Requested), 1 direct review";
   for (const mode of ["view", "menu", "background"]) await notify(events, mode);
   assert.deepEqual(calls, [summary, `Azure DevOps: ${summary}`, `Azure DevOps: ${summary}`]);
+  const privacy = await readFile(new URL("../PRIVACY.md", import.meta.url), "utf8");
+  assert.match(privacy, /pipeline alerts also include pipeline\/run names and status, but not links/u);
+  assert.doesNotMatch(privacy, /not names or links/u);
+});
+
+test("opening the menu during background sync reuses that sync after acknowledging NEW badges", async (t) => {
+  const folder = await mkdtemp(join(tmpdir(), "azure-devops-menu-overlap-test-"));
+  t.after(() => rm(folder, { recursive: true, force: true }));
+  const prefs = { platform: "services", organization: "test", project: "Test Project", pat: "synthetic-pat" };
+  const snapshot = {
+    updated: Date.now() - 1_000,
+    rows: [],
+    notes: [],
+    reviews: [{ key: "repo:2", requiredChecks: "unavailable" }],
+    newReviewKeys: ["repo:2"],
+    approvals: "available",
+    environments: "available",
+    release: "unavailable",
+    approvalQueueVersion: 2,
+    projectUrl: "https://example.test",
+  };
+  const store = new Store(folder);
+  const tag = store.authTag(configure(prefs).snapshotScope, prefs.pat);
+  const save = (snapshot) =>
+    store.save("synthetic-scope", tag, { snapshot, releaseProbe: 0, includesApprovedReviews: true });
+  save(snapshot);
+  store.begin();
+  let networkCalls = 0;
+  const acknowledging = Promise.withResolvers();
+  const harness = await monitorHarness({
+    mode: "menu",
+    cached: snapshot,
+    acknowledge: (...args) => {
+      acknowledging.resolve();
+      return acknowledgeNewReviews(folder, prefs, args[2]);
+    },
+    refresh: (_folder, _prefs, scheduled, options) =>
+      refresh(folder, prefs, scheduled, {
+        ...options,
+        fetch: async () => {
+          networkCalls++;
+          throw new Error("Unexpected duplicate network request");
+        },
+      }),
+  });
+  harness.render();
+  const opening = harness.execute();
+  await acknowledging.promise;
+  const completed = { ...snapshot, updated: Date.now() };
+  try {
+    save(completed);
+    store.finish(true);
+  } finally {
+    store.close();
+  }
+  const result = await opening;
+  assert.equal(networkCalls, 0);
+  assert.equal(result.problem, undefined);
+  assert.equal(result.snapshot.updated, completed.updated);
+  assert.deepEqual(result.snapshot.newReviewKeys, ["repo:2"]);
+  const saved = readCachedSnapshot(folder, prefs).snapshot;
+  assert.ok(saved.newReviewExpires["repo:2"] >= completed.updated + 300_000);
 });
 
 async function monitorHarness({
@@ -239,6 +304,7 @@ test("only opening the menu observes badges, including PRs discovered by that re
       },
       refresh: async (_folder, _prefs, _scheduled, options) => {
         assert.equal(options.observeNewReviews, mode === "menu");
+        assert.equal(typeof options.reuseOverlappingRefreshSince, mode === "menu" ? "number" : "undefined");
         return { snapshot };
       },
     });

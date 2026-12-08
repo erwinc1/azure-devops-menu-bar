@@ -389,7 +389,12 @@ test("opening the menu fetches even when the last snapshot is fresh", async (t) 
   assert.deepEqual(readCachedSnapshot(folder, prefs), {});
   assert.deepEqual(await readdir(folder), []);
   const run = (elapsed: number, scheduled: boolean) =>
-    refresh(folder, prefs, scheduled, { fetch: fetcher, clock: () => now + elapsed, reuseOverlappingRefresh: true });
+    refresh(folder, prefs, scheduled, {
+      fetch: fetcher,
+      clock: () => now + elapsed,
+      reuseOverlappingRefresh: true,
+      reuseOverlappingRefreshSince: scheduled ? undefined : now + elapsed,
+    });
   const first = await run(0, false);
   assert.equal(first.snapshot?.updated, now);
   assert.deepEqual(readCachedSnapshot(folder, prefs), { snapshot: first.snapshot });
