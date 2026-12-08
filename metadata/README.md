@@ -6,16 +6,16 @@ Use genuine captures made on macOS with Raycast. Do not publish the fixture as a
 2. Launch the isolated development commands in Raycast. For companion-window shots, press the Capture Window hotkey and enable **Save to Metadata**. Raycast Window Capture does not capture macOS menu popovers; capture the open demo menu and repository submenu with macOS screenshot tools instead. For the setup screenshot, open an unconfigured non-demo command and leave all account and credential fields empty. The demo has no required preferences, so it does not show the setup form.
 3. Copy the saved PNGs from the demo's `metadata/` to this `metadata/` directory and use these names:
 
-   | File                | Composition                                                                        |
-   | ------------------- | ---------------------------------------------------------------------------------- |
-   | `menu-bar.png`      | Native desktop capture showing the menu-bar item, open menu and repository submenu |
-   | `pull-requests.png` | PR evidence showing a repository/assignment filter and matching rows               |
-   | `pipelines.png`     | Actionable requests and recent build results in the Pipelines list                 |
-   | `setup.png`         | Empty preferences onboarding form with connection and PAT scope help               |
+   | File                | Composition                                                          |
+   | ------------------- | -------------------------------------------------------------------- |
+   | `menu-bar.png`      | Native desktop capture showing the menu-bar item and its open menu   |
+   | `pull-requests.png` | PR evidence showing a repository/assignment filter and matching rows |
+   | `pipelines.png`     | Actionable requests and recent build results in the Pipelines list   |
+   | `setup.png`         | Empty preferences onboarding form with connection and PAT scope help |
 
 4. Verify all captures are **2000 × 1250**, **16:10**, PNG. Inspect them for accidentally visible account, tenant, network or device data. `npm run check:store` validates required file presence and dimensions, but does not check padding or background consistency. In a Raycast extensions checkout, also run `python3 scripts/check_metadata_images.py extensions/azure-devops-menu-bar` with the validator's NumPy/Pillow dependencies installed. Stop the demo watcher and remove the isolated demo from Raycast when done.
 
-For the lead Store screenshot, use a real desktop capture with the synthetic demo's menu-bar item above its open menu and repository submenu, following the [Pomodoro Store screenshot](https://www.raycast.com/asubbotin/pomodoro) as a layout reference. Keep their native placement. Crop and scale the capture uniformly to **2000 × 1250** as needed; do not detach the menus, add a companion window or fabricate a window frame. Use the same **Golden Gate Sunset** wallpaper and hide unrelated apps, widgets, menu-bar items and personal data before capturing.
+For the lead Store screenshot, use a real desktop capture with the synthetic demo's menu-bar item above its open menu, following the [Pomodoro Store screenshot](https://www.raycast.com/asubbotin/pomodoro) as a layout reference. The repository submenu may also be open. Keep their native placement. Crop and scale the capture uniformly to **2000 × 1250** as needed; do not detach the menus, add a companion window or fabricate a window frame. Use the same **Golden Gate Sunset** wallpaper and hide unrelated apps, widgets, menu-bar items and personal data before capturing.
 
 Pomodoro's menu-bar image was added in December 2022, before the image validator was introduced in June 2026. Its published menu image also fails the current validator. Report this discrepancy explicitly if a native menu-only capture is rejected; do not add a Raycast window merely to satisfy the detector.
 
