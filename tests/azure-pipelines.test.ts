@@ -361,7 +361,74 @@ test("pipeline menu keeps attention first, correlates by run identity, and exclu
   );
 });
 
-test("YAML personal approval discovery includes completed nested checkpoints but ignores retired attempts and history", async () => {
+test("YAML personal checkmarks follow each pending gate and clear when execution resumes", async () => {
+  const approvalId = (gate: number) => `3fefc2ed-4718-4446-9e98-00000000000${gate}`;
+  for (const phase of [
+    { gate: 1, personal: false, waiting: true },
+    { gate: 1, personal: true, waiting: true },
+    { gate: 1, personal: true, waiting: false },
+    { gate: 2, personal: false, waiting: true },
+    { gate: 2, personal: true, waiting: true },
+    { gate: 2, personal: true, waiting: false },
+  ]) {
+    const api = client(
+      transport((url) => {
+        if (url.pathname.endsWith("build/definitions")) return collection();
+        if (url.pathname.endsWith("build/builds"))
+          return collection(
+            url.searchParams.get("statusFilter") === "completed"
+              ? []
+              : [{ id: 10, definition: { id: 1, name: "Deploy" }, status: "inProgress" }],
+          );
+        if (url.pathname.endsWith("/timeline"))
+          return json({
+            records: Array.from({ length: phase.gate }, (_, index) => ({
+              id: approvalId(index + 1),
+              type: "Checkpoint.Approval",
+              state: index + 1 === phase.gate && phase.waiting ? "inProgress" : "completed",
+            })),
+          });
+        if (url.pathname.endsWith("pipelines/approvals"))
+          return collection(
+            Array.from({ length: phase.gate }, (_, index) => {
+              const current = index + 1 === phase.gate;
+              const personal = !current || phase.personal;
+              return {
+                id: approvalId(index + 1),
+                status: current && phase.waiting ? "pending" : "approved",
+                steps: [
+                  {
+                    status: personal ? "approved" : "pending",
+                    assignedApprover: { id: guid },
+                    actualApprover: personal ? { id: guid } : undefined,
+                  },
+                  { status: "pending", assignedApprover: { id: group1 } },
+                ],
+              };
+            }),
+          );
+        return json({}, 403);
+      }),
+    );
+    const data = await pipelines(api, now, true, viewer);
+    const approved = phase.waiting && phase.personal;
+    assert.equal(data.rows.find((row) => row.key === "build:10")?.approvedByMe, approved, JSON.stringify(phase));
+    assert.equal(
+      data.rows.some((row) => row.state === "Approval Requested"),
+      phase.waiting && !phase.personal,
+    );
+    assert.equal(pipelineMenuRows(data.rows, false).length, approved ? 0 : 1);
+    assert.equal(
+      matchesPipelineVisibility(
+        data.rows.find((row) => row.key === "build:10")!,
+        false,
+      ),
+      !approved,
+    );
+  }
+});
+
+test("completed nested YAML checkpoints do not retain personal approval during resumed execution", async () => {
   const approvalId = "3fefc2ed-4718-4446-9e98-000000000001";
   const queried: string[] = [];
   const api = client(
@@ -409,13 +476,16 @@ test("YAML personal approval discovery includes completed nested checkpoints but
   );
   const data = await pipelines(api, now, true, viewer);
   assert.deepEqual(queried, [approvalId]);
-  assert.equal(data.rows.find((row) => row.key === "build:10")?.approvedByMe, true);
+  assert.equal(data.rows.find((row) => row.key === "build:10")?.approvedByMe, false);
   assert.equal(data.rows.find((row) => row.key === "build:9")?.approvedByMe, false);
   assert.deepEqual(
     pipelineMenuRows(data.rows).map((row) => row.key),
     ["build:10"],
   );
-  assert.deepEqual(pipelineMenuRows(data.rows, false), []);
+  assert.deepEqual(
+    pipelineMenuRows(data.rows, false).map((row) => row.key),
+    ["build:10"],
+  );
   assert.equal(
     data.rows.some((row) => row.kind === "Request"),
     false,
@@ -426,7 +496,69 @@ test("YAML personal approval discovery includes completed nested checkpoints but
   );
 });
 
-test("classic active stages retain personal approval without pending requests and do not attribute stale attempts", async () => {
+test("classic personal checkmarks distinguish pre/post gates and clear after each resumes", async () => {
+  for (const phase of [
+    { type: "preDeploy", personal: false, waiting: true },
+    { type: "preDeploy", personal: true, waiting: true },
+    { type: "preDeploy", personal: true, waiting: false },
+    { type: "postDeploy", personal: false, waiting: true },
+    { type: "postDeploy", personal: true, waiting: true },
+    { type: "postDeploy", personal: true, waiting: false },
+  ]) {
+    const api = client(
+      transport((url) => {
+        if (url.pathname.endsWith("definitions")) return collection();
+        if (url.pathname.endsWith("releases"))
+          return collection([
+            {
+              id: 2,
+              name: "Release 2",
+              status: "active",
+              releaseDefinition: { id: 1, name: "Deploy" },
+              environments: [{ id: 3, name: "Prod", status: "inProgress", deploySteps: [{ attempt: 1 }] }],
+            },
+          ]);
+        if (url.pathname.endsWith("approvals")) {
+          const approval = (id: number, approvalType: string, personal: boolean) => ({
+            id,
+            release: { id: 2 },
+            releaseEnvironment: { id: 3 },
+            status: personal ? "approved" : "pending",
+            approvedBy: personal ? { id: guid } : undefined,
+            approver: { id: guid },
+            approvalType,
+            attempt: 1,
+          });
+          if (url.searchParams.get("statusFilter") === "pending")
+            return collection(
+              phase.waiting
+                ? [{ ...approval(11, phase.type, false), approver: { id: phase.personal ? group1 : guid } }]
+                : [],
+            );
+          return collection([
+            ...(phase.type === "postDeploy" ? [approval(9, "preDeploy", true)] : []),
+            ...(phase.personal ? [approval(10, phase.type, true)] : []),
+          ]);
+        }
+        return collection();
+      }),
+    );
+    const data = await classicReleases(api, now, false, viewer);
+    const approved = phase.waiting && phase.personal;
+    assert.equal(
+      Boolean(data.rows.find((row) => row.key === "release:2:stage:3:1")?.approvedByMe),
+      approved,
+      JSON.stringify(phase),
+    );
+    assert.equal(
+      data.rows.some((row) => row.state === "Approval Requested"),
+      phase.waiting && !phase.personal,
+    );
+    assert.equal(pipelineMenuRows(data.rows, false).length, approved ? 0 : 1);
+  }
+});
+
+test("classic resumed stages clear personal approval and do not attribute stale attempts", async () => {
   const api = client(
     transport((url) => {
       if (url.pathname.endsWith("definitions")) return collection([{ id: 1, name: "Deploy" }]);
@@ -487,7 +619,7 @@ test("classic active stages retain personal approval without pending requests an
   );
   const data = await classicReleases(api, now, false, viewer);
   assert.equal(data.available, true);
-  assert.equal(data.rows.find((row) => row.key === "release:2:stage:3:2")?.approvedByMe, true);
+  assert.equal(data.rows.find((row) => row.key === "release:2:stage:3:2")?.approvedByMe, false);
   assert.equal(data.rows.find((row) => row.key === "release:2:stage:4:1")?.approvedByMe, false);
   assert.equal(data.rows.find((row) => row.key === "release:2:stage:5:1")?.approvedByMe, false);
   assert.deepEqual(
@@ -496,7 +628,7 @@ test("classic active stages retain personal approval without pending requests an
   );
   assert.deepEqual(
     pipelineMenuRows(data.rows, false).map((row) => row.key),
-    ["release:2:stage:4:1"],
+    ["release:2:stage:3:2", "release:2:stage:4:1"],
   );
 });
 

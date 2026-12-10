@@ -159,6 +159,95 @@ test("favorites serialize rapid toggles, persist IDs independently of project ch
   assert.equal(storage.get(key), "not json");
 });
 
+test("favorites render saved ordering synchronously on reopen, including after removing the last favorite", async () => {
+  const cache = new Map();
+  const storage = new Map();
+  const first = await displayHarness({ cache, storage });
+  const render = (harness) => harness.render((ui) => ui.useFavoriteRepositories());
+  assert.equal(render(first).initialized, false);
+  await first.settle();
+  assert.equal(render(first).initialized, true);
+  await render(first).toggle("beta");
+  const reopen = await displayHarness({ cache, storage });
+  assert.deepEqual(Array.from(render(reopen).favorites), ["beta"]);
+  assert.equal(render(reopen).initialized, true);
+  await reopen.settle();
+  assert.deepEqual(Array.from(render(reopen).favorites), ["beta"]);
+  await render(reopen).toggle("beta");
+  const empty = await displayHarness({ cache, storage });
+  assert.deepEqual(Array.from(render(empty).favorites), []);
+  assert.equal(render(empty).initialized, true);
+  await empty.settle();
+  const cold = await displayHarness({ storage });
+  assert.equal(render(cold).initialized, false);
+  await cold.settle();
+  assert.equal(render(cold).initialized, true);
+  const otherOrg = await displayHarness({
+    cache,
+    storage,
+    prefs: { platform: "services", organization: "different", project: "Main", pat: "synthetic-pat" },
+  });
+  assert.equal(render(otherOrg).initialized, false);
+  await otherOrg.settle();
+  assert.deepEqual(Array.from(render(otherOrg).favorites), []);
+});
+
+test("failed favorite saves leave the synchronous mirror unchanged", async () => {
+  const cache = new Map();
+  const storage = new Map();
+  const initial = await displayHarness({ cache, storage });
+  initial.render((ui) => ui.useFavoriteRepositories());
+  await initial.settle();
+  await initial.render((ui) => ui.useFavoriteRepositories()).toggle("beta");
+  const failing = await displayHarness({
+    cache,
+    storage,
+    save: async () => {
+      throw new Error("Write failed");
+    },
+  });
+  failing.render((ui) => ui.useFavoriteRepositories());
+  await failing.settle();
+  await failing.render((ui) => ui.useFavoriteRepositories()).toggle("beta");
+  assert.equal(failing.failures.length, 1);
+  const reopened = await displayHarness({ cache, storage });
+  assert.deepEqual(Array.from(reopened.render((ui) => ui.useFavoriteRepositories()).favorites), ["beta"]);
+  await reopened.settle();
+});
+
+test("favorites cache is available before save revalidation finishes and invalid cache reloads durable choices", async () => {
+  const cache = new Map();
+  const storage = new Map();
+  const blocked = Promise.withResolvers();
+  let reads = 0;
+  const harness = await displayHarness({
+    cache,
+    storage,
+    read: async (key) => (++reads === 3 ? blocked.promise : storage.get(key)),
+  });
+  const render = () => harness.render((ui) => ui.useFavoriteRepositories());
+  render();
+  await harness.settle();
+  const saving = render().toggle("beta");
+  await setImmediate();
+  const reopened = await displayHarness({ cache, storage });
+  assert.deepEqual(Array.from(reopened.render((ui) => ui.useFavoriteRepositories()).favorites), ["beta"]);
+  await reopened.settle();
+  const [key] = storage.keys();
+  blocked.resolve(storage.get(key));
+  await saving;
+  for (const invalid of ["not json", JSON.stringify({ wrong: "shape" })]) {
+    cache.set(key, invalid);
+    const cold = await displayHarness({ cache, storage });
+    assert.equal(cold.render((ui) => ui.useFavoriteRepositories()).initialized, false);
+    assert.match(cold.render((ui) => ui.useFavoriteRepositories()).problem, /Favorites cache could not be read/u);
+    await cold.settle();
+    assert.deepEqual(Array.from(cold.render((ui) => ui.useFavoriteRepositories()).favorites), ["beta"]);
+    assert.equal(cold.render((ui) => ui.useFavoriteRepositories()).problem, undefined);
+    assert.deepEqual(JSON.parse(cache.get(key)), ["beta"]);
+  }
+});
+
 test("pipeline approvals use checkmarks while new attention keeps the bell and other status icons stay unchanged", async () => {
   const { ui } = await displayHarness();
   for (const state of pipelineData.actionStates) assert.equal(ui.statusIcon({ state }), "🔔");

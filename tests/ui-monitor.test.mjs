@@ -8,6 +8,7 @@ import { demoSnapshot } from "../fixtures/demo.ts";
 import { matchesReviewVisibility } from "../src/azure/reviews.ts";
 import { reviewBadges } from "../src/review-votes.ts";
 import { configure } from "../src/config.ts";
+import { pipelineActivityVersion } from "../src/pipeline-state.ts";
 import { acknowledgeNewReviews, expireNewReviews, readCachedSnapshot, refresh, Store } from "../src/monitor.ts";
 import { load, hookState } from "./helpers/ui-harness.mjs";
 
@@ -93,7 +94,7 @@ test("opening the menu during background sync reuses that sync after acknowledgi
     environments: "available",
     release: "unavailable",
     approvalQueueVersion: 2,
-    activityVersion: 1,
+    activityVersion: pipelineActivityVersion,
     projectUrl: "https://example.test",
   };
   const store = new Store(folder);

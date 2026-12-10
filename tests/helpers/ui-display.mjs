@@ -12,6 +12,7 @@ export async function displayHarness({
   isDevelopment = Boolean(demo),
   prefs = { platform: "services", organization: "test", project: "Main", pat: "synthetic-pat" },
   save = async (key, value) => storage.set(key, value),
+  read = async (key) => storage.get(key),
 } = {}) {
   const hooks = hookState();
   const { cells } = hooks;
@@ -28,7 +29,7 @@ export async function displayHarness({
           cache.set(key, value);
         }
       },
-      LocalStorage: { getItem: async (key) => storage.get(key), setItem: save },
+      LocalStorage: { getItem: read, setItem: save },
       getPreferenceValues: () => prefs,
       Icon: {
         Clock: "clock",

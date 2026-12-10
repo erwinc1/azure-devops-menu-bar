@@ -6,7 +6,7 @@ import { newReviewBadge, reviewBadges } from "../src/review-votes.ts";
 import { load } from "./helpers/ui-harness.mjs";
 import { displayHarness } from "./helpers/ui-display.mjs";
 
-const noFavorites = () => ({ favorites: [], loading: false });
+const noFavorites = () => ({ favorites: [], initialized: true, loading: false });
 
 const pipelineVisibility = () => ({
   includeApproved: true,
@@ -180,7 +180,7 @@ test("the PR menu shows only populated favorite groups and a plain divider only 
     "./azure/reviews.ts": { groupReviewsByRepository, matchesReviewVisibility },
     "./review-votes.ts": { reviewBadges, newReviewBadge },
     "./hooks/use-monitor.ts": { useMonitor: () => ({ snapshot }) },
-    "./hooks/use-favorite-repositories.ts": { useFavoriteRepositories: () => ({ favorites }) },
+    "./hooks/use-favorite-repositories.ts": { useFavoriteRepositories: () => ({ favorites, initialized: true }) },
     "./hooks/use-visibility.ts": {
       useReviewVisibility: () => ({ visibility: {}, toggles: [] }),
       usePipelineVisibility: pipelineVisibility,
@@ -288,6 +288,79 @@ test("menu pipeline badge counts attention only and retains a new request when a
   assert.equal(section.props.children.length, 1);
   assert.equal(section.props.children[0].key, "approval:1");
   assert.equal(tree.props.title, "0·1");
+});
+
+test("real favorites loading preserves the cached menu layout and defers lower content only on a cache miss", async () => {
+  const cache = new Map();
+  const storage = new Map();
+  const seed = await displayHarness({ cache, storage });
+  seed.render((ui) => ui.useFavoriteRepositories());
+  await seed.settle();
+  await seed.render((ui) => ui.useFavoriteRepositories()).toggle("beta");
+  const snapshot = {
+    updated: 1,
+    rows: [],
+    notes: [],
+    reviews: ["alpha", "beta"].map((repository) => ({
+      key: repository,
+      repository,
+      repositoryId: repository,
+      title: `${repository} PR`,
+      assignments: [],
+    })),
+  };
+  for (const mode of ["cached", "cold", "failure"]) {
+    const cold = mode !== "cached";
+    const pending = Promise.withResolvers();
+    const harness = await displayHarness({ cache: cold ? new Map() : cache, storage, read: () => pending.promise });
+    const menu = Object.assign(() => {}, { Section: "section", Item: "item", Submenu: "submenu" });
+    const { default: MenuBar } = await load("menu-bar.tsx", {
+      "@raycast/api": {
+        environment: {},
+        LaunchType: { Background: "background" },
+        Icon: {},
+        MenuBarExtra: menu,
+      },
+      "@raycast/utils": {},
+      "./pipeline-state.ts": pipelineData,
+      "./azure/reviews.ts": { groupReviewsByRepository, matchesReviewVisibility },
+      "./review-votes.ts": { reviewBadges, newReviewBadge },
+      "./hooks/use-monitor.ts": { useMonitor: () => ({ snapshot }) },
+      "./hooks/use-favorite-repositories.ts": { useFavoriteRepositories: harness.ui.useFavoriteRepositories },
+      "./hooks/use-visibility.ts": {
+        useReviewVisibility: () => ({ visibility: {}, toggles: [] }),
+        usePipelineVisibility: pipelineVisibility,
+      },
+      "./ui.tsx": {},
+    });
+    const render = () => harness.render(() => MenuBar());
+    const outline = (node) =>
+      Array.isArray(node)
+        ? Array.from(node, outline)
+        : node && { title: node.props.title, children: outline(node.props.children) };
+    const before = render();
+    if (cold) {
+      assert.equal(before.props.children[2].props.children[1], false);
+      assert.equal(before.props.children[3], false);
+      assert.equal(Boolean(before.props.children[4]), false);
+    } else {
+      assert.equal(before.props.children[2].props.children[1][0].props.title, "⭐ beta (1)");
+      assert.equal(before.props.children[3].props.children[0].props.title, "alpha (1)");
+      assert.equal(before.props.children[4].props.title, "Settings and Capabilities");
+    }
+    if (mode === "failure") pending.reject(new Error("Local storage unavailable"));
+    else pending.resolve([...storage.values()][0]);
+    await harness.settle();
+    const after = render();
+    if (mode === "failure") {
+      assert.match(after.props.children[0].props.children[1].props.title, /Could not load favorite repositories/u);
+      assert.equal(after.props.children[2].props.children[1], false);
+      assert.equal(after.props.children[4].props.title, "Settings and Capabilities");
+      continue;
+    }
+    assert.equal(after.props.children[2].props.children[1][0].props.title, "⭐ beta (1)");
+    if (!cold) assert.deepEqual(outline(before.props.children.slice(2)), outline(after.props.children.slice(2)));
+  }
 });
 
 test("favorites launch context routes inside Pull Requests without loading the normal monitor", async () => {

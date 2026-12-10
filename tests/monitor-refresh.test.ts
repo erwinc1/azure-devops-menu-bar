@@ -257,7 +257,7 @@ test("activity metadata upgrades a fresh cache without resetting the baseline or
   const { calls, fetcher } = mockAzure();
   const run = (elapsed: number) => refresh(folder, prefs, true, { fetch: fetcher, clock: () => now + elapsed });
   const first = await run(0);
-  assert.equal(first.snapshot?.activityVersion, 1);
+  assert.equal(first.snapshot?.activityVersion, 2);
   const store = new Store(folder);
   try {
     const config = configure(prefs);
@@ -265,7 +265,7 @@ test("activity metadata upgrades a fresh cache without resetting the baseline or
     assert.ok(tag);
     const cached = store.cached(tag);
     assert.ok(cached);
-    delete cached.snapshot.activityVersion;
+    cached.snapshot.activityVersion = 1;
     store.updateCached(tag, cached);
   } finally {
     store.close();
@@ -273,7 +273,7 @@ test("activity metadata upgrades a fresh cache without resetting the baseline or
   const before = calls.length;
   const upgraded = await run(1_000);
   assert.equal(upgraded.problem, undefined);
-  assert.equal(upgraded.snapshot?.activityVersion, 1);
+  assert.equal(upgraded.snapshot?.activityVersion, 2);
   assert.ok(calls.length > before);
   assert.deepEqual(upgraded.events, []);
   const after = calls.length;
