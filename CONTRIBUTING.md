@@ -19,7 +19,7 @@ Keep the development watcher running. **Azure DevOps Menu Bar** adds the macOS m
 
 For a Services URL such as `https://dev.azure.com/contoso/Platform%20Tools`, select **Azure DevOps Services**, enter `contoso` as **Organization or Collection**, enter `Platform Tools` as **Project**, and leave **Server Base URL** blank. Use the project name with spaces, not `%20` or the full URL. For Server, follow the [setup instructions](README.md#setup).
 
-Paste a short-lived PAT into Raycast's **Personal Access Token** password field only. Use **Code (Read)**, **Identity (Read)**, and **Build (Read)**; add **Release (Read)** only to test classic releases. Leave **Preferred Repository** and **REST API Version Overrides** blank for the first test.
+Paste a short-lived PAT into Raycast's **Personal Access Token** password field only. Use **Code (Read)**, **Identity (Read)**, and **Build (Read)**; add **Release (Read)** only to test classic releases. Leave **REST API Version Overrides** blank for the first test.
 
 1. Launch **Azure DevOps Menu Bar**, open the menu, and wait for a **Synced** timestamp. The first sync should not show a notification.
 2. Compare a known active reviewer assignment in **Pull Requests** and a known run in **Pipelines** with Azure DevOps. Verify that opening an actionable item takes you to Azure DevOps without making a change.

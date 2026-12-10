@@ -187,7 +187,10 @@ export function usePipelineVisibility() {
 
 async function readFavorites(key: string) {
   const stored = await LocalStorage.getItem<string>(key);
-  if (stored === undefined) return [];
+  if (stored === undefined) {
+    const repository = environment.isDevelopment && demoSnapshot?.reviews[0]?.repositoryId;
+    return repository ? [normalizeId(repository)] : [];
+  }
   const parsed = z.array(z.string().min(1)).safeParse(JSON.parse(stored));
   if (!parsed.success) throw new UserError("Saved favorite repositories could not be read.");
   return [...new Set(parsed.data.map(normalizeId))];

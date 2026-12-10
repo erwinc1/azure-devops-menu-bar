@@ -304,7 +304,7 @@ test("isolated demo never refreshes Azure DevOps or sends notifications", async 
   assert.ok(matchesReviewVisibility(newReview, {}));
   assert.deepEqual(
     reviewBadges(newReview, true).map((badge) => badge.label),
-    ["New pull request", "No Vote", "Required checks failed"],
+    ["New pull request", "No Vote", "Approved", "Approved With Suggestions", "Required checks failed"],
   );
 });
 
@@ -490,13 +490,19 @@ test("the menu marks repositories with visible new PRs and only the new PRs in e
   assert.deepEqual(opened, ["new"]);
 });
 
-test("the PR list clears NEW after the built-in browser action opens the PR", async () => {
+test("the PR list opens without an automatic repository filter and clears NEW after opening a PR", async () => {
   const pr = { key: "pr", title: "PR", repository: "Repo", repositoryId: "repo", assignments: [{ vote: 0 }] };
   const opened = [];
   const list = Object.assign(() => {}, { EmptyView: "empty", Section: "section", Item: "item" });
   const { default: PullRequests } = await load("pull-requests.tsx", {
-    "@raycast/api": { Action: { OpenInBrowser: "browser" }, ActionPanel: "actions", Icon: {}, List: list },
-    react: { useEffect: () => {}, useRef: () => ({}), useState: () => ["", () => {}] },
+    "@raycast/api": {
+      Action: { OpenInBrowser: "browser" },
+      ActionPanel: "actions",
+      Icon: {},
+      List: list,
+      getPreferenceValues: () => assert.fail("PR browsing must not read the removed repository preference"),
+    },
+    react: { useEffect: (effect) => effect(), useRef: () => ({}), useState: () => ["", () => {}] },
     "./azure/reviews.ts": { groupReviewsByRepository, matchesReviewVisibility },
     "./review-votes.ts": { reviewBadges, voteState: () => ({}) },
     "./favorite-repositories.tsx": { __esModule: true, default: "favorites" },
@@ -529,6 +535,8 @@ test("the PR list clears NEW after the built-in browser action opens the PR", as
 async function displayHarness({
   cache = new Map(),
   storage = new Map(),
+  demo,
+  isDevelopment = Boolean(demo),
   prefs = { platform: "services", organization: "test", project: "Main", pat: "synthetic-pat" },
   save = async (key, value) => storage.set(key, value),
 } = {}) {
@@ -553,6 +561,7 @@ async function displayHarness({
   };
   const ui = await load("ui.tsx", {
     "@raycast/api": {
+      environment: { isDevelopment },
       Cache: class {
         get(key) {
           return cache.get(key);
@@ -602,7 +611,7 @@ async function displayHarness({
     "./azure/pipelines.ts": pipelineData,
     "./azure/reviews.ts": { normalizeId },
     "./config.ts": { configure, digest, UserError },
-    "./demo.ts": {},
+    "./demo.ts": { demoSnapshot: demo },
     "./monitor.ts": {},
     "./refresh-feedback.ts": {},
     zod: { z },
@@ -621,6 +630,27 @@ async function displayHarness({
     },
   };
 }
+
+test("the isolated demo defaults to a favorited repository without changing production or saved choices", async () => {
+  const demo = { reviews: [{ repositoryId: "Relay" }] };
+  const harness = await displayHarness({ demo });
+  const render = () => harness.render((ui) => ui.useFavoriteRepositories());
+  render();
+  await harness.settle();
+  assert.deepEqual(Array.from(render().favorites), ["relay"]);
+  await render().toggle("relay");
+  assert.deepEqual(Array.from(render().favorites), []);
+  const reopened = await displayHarness({ demo, storage: harness.storage });
+  reopened.render((ui) => ui.useFavoriteRepositories());
+  await reopened.settle();
+  assert.deepEqual(Array.from(reopened.render((ui) => ui.useFavoriteRepositories()).favorites), []);
+  for (const options of [{ demo, isDevelopment: false }, { isDevelopment: true }]) {
+    const ordinary = await displayHarness(options);
+    ordinary.render((ui) => ui.useFavoriteRepositories());
+    await ordinary.settle();
+    assert.deepEqual(Array.from(ordinary.render((ui) => ui.useFavoriteRepositories()).favorites), []);
+  }
+});
 
 test("both approved Filters default on once, ignore the legacy PR choice, and preserve independent later choices", async () => {
   const cache = new Map([

@@ -43,6 +43,10 @@ test("manifest exposes the scheduled macOS menu and browse views without a separ
     ["menu-bar", "pull-requests", "pipelines"],
   );
   assert.equal(manifest.commands[0].interval, "1m");
+  assert.equal(
+    manifest.preferences.some((pref) => pref.name === "repository"),
+    false,
+  );
   const refresh = manifest.preferences.find((pref) => pref.name === "refreshMinutes");
   assert.equal(refresh.default, "1");
   assert.deepEqual(

@@ -24,6 +24,7 @@ export const demoSnapshot: Snapshot = {
       draft: false,
       requiredChecks: "failed",
       assignments: [{ key: "demo-user", kind: "direct", required: true, vote: 0 }],
+      approvalVotes: [10, 5],
       url: `${root}/_git/Relay/pullrequest/104`,
     },
     {
@@ -50,10 +51,23 @@ export const demoSnapshot: Snapshot = {
       date: hoursAgo(9),
       draft: false,
       assignments: [{ key: "demo-user", kind: "direct", required: false, vote: 10 }],
+      approvalVotes: [10, 10],
       url: `${root}/_git/Compass/pullrequest/33`,
     },
   ],
   rows: [
+    {
+      key: "build:88",
+      runKey: "build:88",
+      pipelineId: "build:13",
+      pipeline: "Compass CI",
+      title: "Compass CI #88",
+      kind: "Run",
+      state: "Running",
+      branch: "main",
+      date: hoursAgo(0.25),
+      url: `${root}/_build/results?buildId=88`,
+    },
     {
       key: "build:211",
       runKey: "build:211",

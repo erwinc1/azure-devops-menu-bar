@@ -2,6 +2,8 @@
 
 Use genuine captures made on macOS with Raycast. Do not publish the fixture as a screenshot or substitute generated UI. Run `npm ci`, then `npm run dev:demo` from the repository; it creates and watches an isolated development extension with no required PAT prompt, no polling, no event HUDs and synthetic content. Its temporary path is printed. Synthetic preference defaults preserve the generated preference types without requiring real credentials. The source checkout's demo module always exports `undefined`; the fixture is copied only into the separate development build and is additionally gated on `environment.isDevelopment`.
 
+The isolated demo initially favorites the first fixture repository (**Relay**) so its star and the divider before other repositories appear in captures. Saved favorite choices still take precedence; ordinary development and distribution builds do not receive demo favorites.
+
 1. Assign a hotkey to Raycast's **Capture Window** command. In its preferences pick a high-contrast wallpaper that will be the same for all shots. Quit or hide unrelated apps and unrelated menu-bar items; ensure no identifying menu-bar details are visible.
 2. Launch the isolated development commands in Raycast. For companion-window shots, press the Capture Window hotkey and enable **Save to Metadata**. Raycast Window Capture does not capture macOS menu popovers; capture the open demo menu and repository submenu with macOS screenshot tools instead. For the setup screenshot, open an unconfigured non-demo command and leave all account and credential fields empty. The demo has no required preferences, so it does not show the setup form.
 3. Copy the saved PNGs from the demo's `metadata/` to this `metadata/` directory and use these names:

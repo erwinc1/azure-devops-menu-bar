@@ -1,5 +1,5 @@
-import { Action, ActionPanel, getPreferenceValues, Icon, List, type LaunchProps } from "@raycast/api";
-import { useEffect, useRef, useState } from "react";
+import { Action, ActionPanel, Icon, List, type LaunchProps } from "@raycast/api";
+import { useState } from "react";
 import { groupReviewsByRepository, matchesReviewVisibility, requiredChecksUnavailable } from "./azure/reviews.ts";
 import { reviewBadges, voteState } from "./review-votes.ts";
 import FavoriteRepositories from "./favorite-repositories.tsx";
@@ -28,18 +28,8 @@ function PullRequestList() {
   const { visibility, toggles } = useReviewVisibility(filters.draft, () => change("draft", ""));
   const { favorites, loading: favoritesLoading, problem: favoritesProblem } = useFavoriteRepositories();
   const [search, setSearch] = useState("");
-  const defaultApplied = useRef(false);
   const reviews = snapshot?.reviews ?? [];
   const newReviews = new Set(snapshot?.newReviewKeys);
-  useEffect(() => {
-    if (!snapshot || defaultApplied.current) return;
-    defaultApplied.current = true;
-    const pref = getPreferenceValues<Preferences>().repository?.trim().toLowerCase();
-    const repository = snapshot.reviews.find((pr) =>
-      [pr.repository, pr.repositoryId].some((key) => key.toLowerCase() === pref),
-    );
-    if (repository) change("repo", repository.repository);
-  }, [snapshot, change]);
   const facets = [
     { key: "repo", title: "Repository", values: distinct(reviews.map((pr) => pr.repository)) },
     { key: "requirement", title: "Reviewer Requirement", values: ["Required", "Optional"] },

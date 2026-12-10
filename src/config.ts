@@ -86,7 +86,7 @@ export function configure(prefs: Prefs) {
   } else {
     throw new UserError("Choose Azure DevOps Services or Server in Extension Preferences.");
   }
-  if ([core, project, prefs.prOnlyProjects, prefs.repository].some((value) => value?.includes(pat))) {
+  if ([core, project, prefs.prOnlyProjects].some((value) => value?.includes(pat))) {
     throw new UserError("Enter the PAT only in the Personal Access Token preference.");
   }
   const overrides: Partial<Record<Family, string>> = {};

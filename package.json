@@ -103,14 +103,6 @@
       "required": false
     },
     {
-      "name": "repository",
-      "title": "Preferred Repository",
-      "description": "Optional repository name or GUID. Sets the initial filter without restricting monitoring.",
-      "placeholder": "web-app",
-      "type": "textfield",
-      "required": false
-    },
-    {
       "name": "refreshMinutes",
       "title": "Minimum Background Refresh Interval",
       "description": "The minimum time between refresh starts when the last refresh succeeded. Raycast's schedule is approximate.",
