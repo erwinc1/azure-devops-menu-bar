@@ -309,8 +309,8 @@ test("real favorites loading preserves the cached menu layout and defers lower c
       assignments: [],
     })),
   };
-  for (const mode of ["cached", "cold", "failure"]) {
-    const cold = mode !== "cached";
+  for (const mode of ["cached", "cold", "failure", "malformed", "cached-failure"]) {
+    const cold = mode !== "cached" && mode !== "cached-failure";
     const pending = Promise.withResolvers();
     const harness = await displayHarness({ cache: cold ? new Map() : cache, storage, read: () => pending.promise });
     const menu = Object.assign(() => {}, { Section: "section", Item: "item", Submenu: "submenu" });
@@ -348,13 +348,19 @@ test("real favorites loading preserves the cached menu layout and defers lower c
       assert.equal(before.props.children[3].props.children[0].props.title, "alpha (1)");
       assert.equal(before.props.children[4].props.title, "Settings and Capabilities");
     }
-    if (mode === "failure") pending.reject(new Error("Local storage unavailable"));
+    if (mode === "failure" || mode === "cached-failure") pending.reject(new Error("Local storage unavailable"));
+    else if (mode === "malformed") pending.resolve("not json");
     else pending.resolve([...storage.values()][0]);
     await harness.settle();
     const after = render();
-    if (mode === "failure") {
+    if (mode === "failure" || mode === "malformed") {
       assert.match(after.props.children[0].props.children[1].props.title, /Could not load favorite repositories/u);
-      assert.equal(after.props.children[2].props.children[1], false);
+      assert.deepEqual(
+        Array.from(after.props.children[2].props.children[1], (repo) => repo.props.title),
+        ["alpha (1)", "beta (1)"],
+      );
+      assert.equal(after.props.children[3], false);
+      assert.equal(after.props.title, "2·0");
       assert.equal(after.props.children[4].props.title, "Settings and Capabilities");
       continue;
     }
