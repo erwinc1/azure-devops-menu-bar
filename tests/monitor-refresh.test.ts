@@ -1,66 +1,12 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { test, type TestContext } from "node:test";
+import { test } from "node:test";
 import { setImmediate } from "node:timers/promises";
 import { matchesReviewVisibility, requiredChecksUnavailable } from "../src/azure/reviews.ts";
 import { configure, digest, type Prefs } from "../src/config.ts";
-import {
-  acknowledgeNewReviews,
-  eventsIn,
-  expireNewReviews,
-  readCachedSnapshot,
-  refresh,
-  Store,
-  transitions,
-  type Snapshot,
-} from "../src/monitor.ts";
-
-const prefs: Prefs = {
-  platform: "services",
-  organization: "test",
-  project: "Test Project",
-  pat: "demo-fake-pat-only-for-local-tests",
-};
-const guid = "bc66aab0-b637-4339-b269-92bf1d5a81fa";
-const approvalId = "bc66aab0-b637-4339-b269-92bf1d5a81fb";
-const now = Date.parse("2026-12-07T13:00:00.000Z");
-const finish = new Date(now + 5_000).toISOString();
-
-const initial: Snapshot = {
-  rows: [],
-  reviews: [],
-  notes: [],
-  approvals: "available",
-  environments: "available",
-  release: "unavailable",
-  updated: now,
-  projectUrl: "https://example.test",
-};
-
-const withFailure: Snapshot = {
-  ...initial,
-  updated: now + 10_000,
-  rows: [
-    {
-      key: "build:2",
-      title: "CI #2",
-      pipeline: "CI",
-      kind: "Run",
-      url: initial.projectUrl,
-      state: "Failed",
-      event: "failed",
-      finishedAt: finish,
-    },
-  ],
-};
-
-async function folderFor(t: TestContext) {
-  const folder = await mkdtemp(join(tmpdir(), "azure-devops-monitor-test-"));
-  t.after(() => rm(folder, { recursive: true, force: true }));
-  return folder;
-}
+import { acknowledgeNewReviews, readCachedSnapshot, refresh, Store, type Snapshot } from "../src/monitor.ts";
+import { prefs, guid, approvalId, now, finish, initial, withFailure, folderFor } from "./helpers/monitor.ts";
 
 function pauseFetch(fetcher: typeof fetch) {
   const entered = Promise.withResolvers<void>();
@@ -72,83 +18,6 @@ function pauseFetch(fetcher: typeof fetch) {
   };
   return { fetcher: paused, entered: entered.promise, release: gate.resolve };
 }
-
-test("initial sync records fingerprints but suppresses notifications", () => {
-  const seen = new Set<string>();
-  assert.deepEqual(
-    transitions(undefined, withFailure, (key) => (seen.add(key), true), configure(prefs).notifications),
-    [],
-  );
-  assert.equal(seen.size, 1);
-});
-
-test("fingerprints exclude mutable titles, timestamps and result display strings", () => {
-  const a = eventsIn(withFailure);
-  const b = eventsIn({
-    ...withFailure,
-    rows: withFailure.rows.map((row) => ({ ...row, title: "Renamed", date: finish, result: "failed" })),
-  });
-  assert.deepEqual(
-    a.map((event) => event.fingerprint),
-    b.map((event) => event.fingerprint),
-  );
-  assert.equal(a[0].detail, "CI #2 (Failed)");
-  assert.equal(b[0].detail, "CI: Renamed (Failed)");
-  const c = eventsIn({ ...withFailure, rows: withFailure.rows.map((row) => ({ ...row, event: "canceled" })) });
-  assert.notEqual(a[0].fingerprint, c[0].fingerprint);
-});
-
-test("pipeline event details identify partially successful runs and classic release pipelines", () => {
-  const events = eventsIn({
-    ...withFailure,
-    rows: [
-      { ...withFailure.rows[0], state: "Partially Succeeded" },
-      { ...withFailure.rows[0], key: "release:3", pipeline: "Deploy Service", title: "Release-3 / Production" },
-    ],
-  });
-  assert.deepEqual(
-    events.map((event) => event.detail),
-    ["CI #2 (Partially Succeeded)", "Deploy Service: Release-3 / Production (Failed)"],
-  );
-});
-
-test("transitions ignore old terminal backfill and newly available optional capabilities", () => {
-  const after: Snapshot = {
-    ...withFailure,
-    approvals: "available",
-    rows: [
-      { ...withFailure.rows[0], finishedAt: new Date(now - 300_000).toISOString() },
-      { ...withFailure.rows[0], key: "approval:3", state: "Approval Requested", event: "approval" },
-    ],
-  };
-  assert.deepEqual(
-    transitions({ ...initial, approvals: "unavailable" }, after, () => true, configure(prefs).notifications),
-    [],
-  );
-});
-
-test("rollback is atomic for snapshots, membership and the ledger; readers see the previous complete state", async (t) => {
-  const folder = await folderFor(t);
-  const writer = new Store(folder);
-  const reader = new Store(folder);
-  try {
-    writer.begin();
-    writer.save("scope", "digest", { snapshot: initial, releaseProbe: now });
-    writer.finish(true);
-    writer.begin();
-    writer.save("scope", "digest", { snapshot: withFailure, releaseProbe: now });
-    writer.saveGroups("account", { expires: now + 1000, value: { user: { id: guid }, groups: [] } });
-    writer.remember("scope", "event");
-    assert.deepEqual(reader.cached("digest")?.snapshot, initial);
-    writer.finish(false);
-    assert.deepEqual(reader.cached("digest")?.snapshot, initial);
-    assert.equal(reader.groups("account"), undefined);
-    assert.equal(writer.remember("scope", "event"), true);
-  } finally {
-    writer.close();
-    reader.close();
-  }
-});
 
 function mockAzure() {
   const calls: URL[] = [];
@@ -825,17 +694,6 @@ test("badge acknowledgements wait for an overlapping refresh and cannot use diff
   assert.equal(readCachedSnapshot(folder, prefs).snapshot?.newReviewKeys, undefined);
   const changed = await acknowledgeNewReviews(folder, { ...prefs, pat: "other-fake-pat" });
   assert.equal(changed.snapshot, undefined);
-});
-
-test("expiry only removes due badges and never mutates the saved snapshot", () => {
-  const snapshot = {
-    ...initial,
-    newReviewKeys: ["unseen", "expired", "remaining"],
-    newReviewExpires: { expired: now, remaining: now + 1 },
-  };
-  assert.deepEqual(expireNewReviews(snapshot, now).newReviewKeys, ["unseen", "remaining"]);
-  assert.deepEqual(expireNewReviews(snapshot, now).newReviewExpires, { remaining: now + 1 });
-  assert.deepEqual(snapshot.newReviewKeys, ["unseen", "expired", "remaining"]);
 });
 
 test("changed or rejected credentials never expose the prior credential's cached snapshot", async (t) => {

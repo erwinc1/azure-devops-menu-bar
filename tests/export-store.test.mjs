@@ -10,6 +10,10 @@ test("Store export keeps runtime and user docs without source-repository tooling
   t.after(() => rm(directory, { recursive: true, force: true }));
   await exportStore(directory);
   const files = await readdir(directory, { recursive: true });
+  assert.deepEqual(
+    files.filter((path) => path.startsWith("src/")).sort(),
+    (await readdir(new URL("../src/", import.meta.url), { recursive: true })).map((path) => `src/${path}`).sort(),
+  );
   for (const path of [
     "src/menu-bar.tsx",
     "src/ui.tsx",

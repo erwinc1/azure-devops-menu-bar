@@ -27,6 +27,32 @@ Paste a short-lived PAT into Raycast's **Personal Access Token** password field 
 
 For screenshots or UI-only development without a PAT, use the [isolated demo](metadata/README.md).
 
+## Code ownership
+
+| Area                                                                                              | Responsibility                                                                                                  |
+| ------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
+| `src/menu-bar.tsx`, `src/pull-requests.tsx`, `src/pipelines.tsx`, `src/favorite-repositories.tsx` | Command layout, actions, and favorites navigation within Pull Requests                                          |
+| `src/hooks/`                                                                                      | Monitor lifecycle, persisted visibility, and serialized favorite writes                                         |
+| `src/ui.tsx`, `src/review-votes.ts`, `src/pipeline-state.ts`                                      | Shared presentation, filters, vote badges, pipeline states, and visibility rules                                |
+| `src/azure/identity.ts`, `src/azure/repositories.ts`, `src/azure/reviews.ts`                      | Identity/membership resolution, repository inventory, and PR discovery/checks                                   |
+| `src/azure/builds.ts`, `src/azure/releases.ts`, `src/azure/environments.ts`                       | YAML/build, classic-release, and environment discovery; `src/azure/pipelines.ts` aggregates them                |
+| `src/azure/http.ts`                                                                               | Read-only transport, shared concurrency limits, pagination, API negotiation, and optional capability reads      |
+| `src/monitor.ts`, `src/monitor/`                                                                  | Refresh coordination and cached access; separate storage, event transitions, NEW calculations, and shared types |
+
+Keep network discovery out of presentation helpers and hooks' persistence concerns out of command layouts. Preserve cache keys, persisted shapes, credential boundaries, transaction/savepoint boundaries, request limits, ordering, and error behavior when moving code.
+
+`Store` owns transaction finalization: callers explicitly commit successful work, and closing rolls back any unfinished transaction before releasing the connection. Keep its transaction guard inside `Store` so refresh and badge acknowledgements cannot maintain conflicting lifecycle state.
+
+Tests use Node's built-in runner. Root-level `tests/*.test.ts` and `tests/*.test.mjs` are discovered by `npm test`; `tests/helpers/` contains shared fixtures and the UI VM/hook harness. Suites are grouped by domain so focused checks can run before the full suite:
+
+```sh
+node --test --disable-warning=MODULE_TYPELESS_PACKAGE_JSON tests/azure-*.test.ts
+node --test --disable-warning=MODULE_TYPELESS_PACKAGE_JSON tests/monitor-*.test.ts
+node --test --disable-warning=MODULE_TYPELESS_PACKAGE_JSON tests/ui-*.test.mjs
+```
+
+Keep scenario assertions with their domain and share only identical harness mechanics. Store export tests verify that every runtime module is included and developer-only files remain excluded.
+
 ## Store submission
 
 Tests, demo fixtures, development scripts, and contributor documentation stay in this source repository. `npm run export:store -- /path/to/empty-directory` creates a Store-only extension with the runtime, user documentation, images, build configuration, and lockfile. The export has no tests or developer-only script references.
