@@ -383,6 +383,35 @@ test("refresh fills in approved PRs from a fresh legacy cache without generating
   );
 });
 
+test("activity metadata upgrades a fresh cache without resetting the baseline or replaying notifications", async (t) => {
+  const folder = await folderFor(t);
+  const { calls, fetcher } = mockAzure();
+  const run = (elapsed: number) => refresh(folder, prefs, true, { fetch: fetcher, clock: () => now + elapsed });
+  const first = await run(0);
+  assert.equal(first.snapshot?.activityVersion, 1);
+  const store = new Store(folder);
+  try {
+    const config = configure(prefs);
+    const tag = store.authTag(config.snapshotScope, config.pat, false);
+    assert.ok(tag);
+    const cached = store.cached(tag);
+    assert.ok(cached);
+    delete cached.snapshot.activityVersion;
+    store.updateCached(tag, cached);
+  } finally {
+    store.close();
+  }
+  const before = calls.length;
+  const upgraded = await run(1_000);
+  assert.equal(upgraded.problem, undefined);
+  assert.equal(upgraded.snapshot?.activityVersion, 1);
+  assert.ok(calls.length > before);
+  assert.deepEqual(upgraded.events, []);
+  const after = calls.length;
+  assert.equal((await run(1_001)).snapshot?.updated, now + 1_000);
+  assert.equal(calls.length, after);
+});
+
 test("opening the menu fetches even when the last snapshot is fresh", async (t) => {
   const folder = await folderFor(t);
   const { calls, fetcher } = mockAzure();
@@ -542,6 +571,12 @@ test("PR-only projects add group-assigned reviews but never pipelines or direct-
   assert.ok(result.snapshot.notes.includes(requiredChecksUnavailable));
   assert.deepEqual(
     result.snapshot.reviews.filter((review) => matchesReviewVisibility(review)).map(({ key }) => key),
+    ["repo-1:1", "repo-2:2", "repo-3:3", "repo-5:5"],
+  );
+  assert.deepEqual(
+    result.snapshot.reviews
+      .filter((review) => matchesReviewVisibility(review, { includeApproved: false }))
+      .map(({ key }) => key),
     ["repo-1:1", "repo-2:2", "repo-3:3"],
   );
   assert.deepEqual(

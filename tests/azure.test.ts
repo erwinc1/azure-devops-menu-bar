@@ -2,7 +2,15 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { z } from "zod";
 import { ApiError, Azure, mapBounded } from "../src/azure/http.ts";
-import { classicReleases, classify, pipelines, runRequests, type PipelineRow } from "../src/azure/pipelines.ts";
+import {
+  classicReleases,
+  classify,
+  matchesPipelineVisibility,
+  pipelineMenuRows,
+  pipelines,
+  runRequests,
+  type PipelineRow,
+} from "../src/azure/pipelines.ts";
 import {
   currentUser,
   groupReviewsByRepository,
@@ -10,7 +18,9 @@ import {
   matchesReviewVisibility,
   matchReviews,
   memberships,
+  pullRequest,
   reviews,
+  repositoryInventory,
 } from "../src/azure/reviews.ts";
 import { configure, type Prefs } from "../src/config.ts";
 
@@ -46,6 +56,13 @@ test("Services configuration separates Core, Graph, and Release hosts", () => {
   assert.equal(notifications.succeeded, false);
   assert.equal(notifications.canceled, false);
   assert.equal(notifications.approval, true);
+});
+
+test("background refresh defaults to one minute and preserves explicit intervals", () => {
+  assert.equal(configure(prefs).refreshMs, 60_000);
+  for (const minutes of ["1", "5", "10", "20", "30", "60"] as const) {
+    assert.equal(configure({ ...prefs, refreshMinutes: minutes }).refreshMs, Number(minutes) * 60_000);
+  }
 });
 
 test("Server preserves virtual directory, port, and collection and rejects unsafe preference URLs", () => {
@@ -321,7 +338,27 @@ const candidate = {
 
 const viewer = { user: { id: guid }, groups: [{ id: group2, subjectDescriptor: "vssgp.Group" }] };
 
-test("drafts and personal approvals are hidden by default and can be included independently", () => {
+test("PR approval badges include every individual reviewer but not group aggregate votes", () => {
+  const parsed = pullRequest.parse({
+    ...candidate,
+    reviewers: [
+      { id: guid, vote: 0 },
+      { id: "another-reviewer", vote: 10 },
+      { id: "suggesting-reviewer", vote: 5 },
+      { id: "third-reviewer", vote: 10 },
+      { id: group2, vote: 10, isContainer: true },
+      { id: "rejected-reviewer", vote: -10 },
+      { id: "waiting-reviewer", vote: -5 },
+      { id: "unvoted-reviewer" },
+    ],
+  });
+  const [pr] = matchReviews([parsed, parsed], viewer, configure(prefs).projectRoot);
+  assert.deepEqual(pr.approvalVotes, [10, 5, 10]);
+  assert.equal(pr.assignments.length, 2);
+  assert.equal(matchesReviewVisibility(pr, { includeApproved: false }), true);
+});
+
+test("personal approvals default to shown and drafts stay hidden, with independent controls", () => {
   const reviews = matchReviews(
     [
       { ...candidate, reviewers: [{ id: guid }] },
@@ -335,8 +372,10 @@ test("drafts and personal approvals are hidden by default and can be included in
   );
   const ids = (visibility?: Parameters<typeof matchesReviewVisibility>[1]) =>
     reviews.filter((pr) => matchesReviewVisibility(pr, visibility)).map((pr) => Number(pr.key.split(":")[1]));
-  assert.deepEqual(ids(), [31, 35]);
-  assert.deepEqual(ids({ includeDrafts: true }), [31, 32, 35]);
+  assert.deepEqual(ids(), [31, 33, 35]);
+  assert.deepEqual(ids({ includeDrafts: true }), [31, 32, 33, 34, 35]);
+  assert.deepEqual(ids({ includeApproved: false }), [31, 35]);
+  assert.deepEqual(ids({ includeDrafts: true, includeApproved: false }), [31, 32, 35]);
   assert.deepEqual(ids({ includeApproved: true }), [31, 33, 35]);
   assert.deepEqual(ids({ includeDrafts: true, includeApproved: true }), [31, 32, 33, 34, 35]);
 });
@@ -390,7 +429,8 @@ test("direct/group required and optional assignments, votes, deduplication, and 
     configure(prefs).projectRoot,
   );
   assert.equal(result.length, 4);
-  assert.equal(result.filter((pr) => matchesReviewVisibility(pr)).length, 2);
+  assert.equal(result.filter((pr) => matchesReviewVisibility(pr)).length, 4);
+  assert.equal(result.filter((pr) => matchesReviewVisibility(pr, { includeApproved: false })).length, 2);
   assert.deepEqual(
     result.slice(2).map((pr) => pr.assignments.map((assignment) => [assignment.kind, assignment.vote])),
     [
@@ -559,7 +599,7 @@ test("project pipeline inventory retains paginated definitions, pending approval
       if (url.pathname.endsWith("pipelines/approvals")) {
         assert.deepEqual(
           url.searchParams.get("approvalIds")?.split(",").sort(),
-          Array.from({ length: 9 }, (_, index) => approvalId(index + 1)),
+          Array.from({ length: 10 }, (_, index) => approvalId(index + 1)).sort(),
         );
         assert.equal(url.searchParams.get("$expand"), "steps");
         const direct = { status: "pending", assignedApprover: { id: guid } };
@@ -595,6 +635,8 @@ test("project pipeline inventory retains paginated definitions, pending approval
   assert.equal(result.environments, "unavailable");
   assert.equal(result.rows.find((r) => r.key === "definition:3")?.state, "Not Run");
   assert.equal(result.rows.find((r) => r.key === "definition:2")?.state, "Failed");
+  assert.equal(result.rows.find((r) => r.key === "build:90")?.approvedByMe, true);
+  assert.equal(result.rows.find((r) => r.key === "build:91")?.approvedByMe, false);
   assert.deepEqual(
     result.rows
       .filter((r) => r.event === "approval")
@@ -701,4 +743,311 @@ test("classic release access is probed, read-only, and detects pending approvals
   assert.deepEqual(await classicReleases(denied, now, false, viewer), { available: false, rows: [] });
   assert.deepEqual(await classicReleases(denied, now, true, viewer), { available: false, rows: [] });
   assert.equal(probes, 1);
+});
+
+test("favorites reorder repository groups without pinning empty repos, merging names, or reordering PRs", () => {
+  const [pr] = matchReviews([{ ...candidate, reviewers: [{ id: guid }] }], viewer, configure(prefs).projectRoot);
+  const items = [
+    { ...pr, key: "a:1", repositoryId: "a", repository: "Alpha" },
+    { ...pr, key: "z:1", repositoryId: "z", repository: "Zulu" },
+    { ...pr, key: "b:2", repositoryId: "b", repository: "Beta" },
+    { ...pr, key: "b:1", repositoryId: "b", repository: "Beta" },
+    { ...pr, key: "other:1", repositoryId: "other", repository: "Beta" },
+  ];
+  const groups = groupReviewsByRepository(items, ["{Z}", "B", "empty"]);
+  assert.deepEqual(
+    groups.map((repo) => repo.id),
+    ["b", "z", "a", "other"],
+  );
+  assert.deepEqual(
+    groups[0].reviews.map((pr) => pr.key),
+    ["b:2", "b:1"],
+  );
+  assert.deepEqual(groupReviewsByRepository([], ["z"]), []);
+});
+
+test("repository inventory paginates all configured projects independently of PRs and reports access errors", async () => {
+  const requested: string[] = [];
+  const api = client(
+    transport((url) => {
+      assert.ok(url.pathname.endsWith("/git/repositories"));
+      requested.push(url.pathname);
+      if (url.pathname.includes("/Extra/"))
+        return collection([
+          { id: group1, name: "Same Name", project: { id: group1, name: "Extra" } },
+          { id: group2.toUpperCase(), name: "Empty Repo", project: { id: group1, name: "Extra" } },
+        ]);
+      if (url.pathname.includes("/Denied/")) return json({}, 403);
+      return url.searchParams.has("continuationToken")
+        ? collection([{ id: guid, name: "Same Name" }])
+        : collection([{ id: group2, name: "Empty Repo" }], { "x-ms-continuationtoken": "next" });
+    }),
+    { ...prefs, prOnlyProjects: "Extra, Denied" },
+  );
+  const inventory = await repositoryInventory(api);
+  assert.equal(requested.length, 4);
+  assert.equal(inventory.repositories.length, 3);
+  assert.equal(inventory.repositories.filter((repo) => repo.name === "Same Name").length, 2);
+  assert.ok(inventory.repositories.some((repo) => repo.name === "Empty Repo"));
+  assert.match(inventory.notes[0], /Denied.*403/u);
+  await assert.rejects(
+    repositoryInventory(client(transport(() => json({}, 401)))),
+    (error: ApiError) => error.status === 401,
+  );
+});
+
+test("pipeline menu keeps attention first, correlates by run identity, and excludes passive items from attention", () => {
+  const run: PipelineRow = {
+    key: "build:1",
+    runKey: "build:1",
+    pipelineId: "build:5",
+    pipeline: "Deploy",
+    title: "Deploy #1",
+    kind: "Run",
+    state: "Running",
+    url: "https://example.test",
+  };
+  const rows: PipelineRow[] = [
+    { ...run, key: "env:1:1", kind: "Environment Deployment" },
+    run,
+    { ...run, key: "definition:5", kind: "Pipeline" },
+    { ...run, key: "done", runKey: "done", state: "Succeeded", approvedByMe: true },
+    { ...run, key: "approved-env", runKey: "build:2", kind: "Environment Deployment" },
+    { ...run, key: "build:2", runKey: "build:2", approvedByMe: true },
+    { ...run, key: "build:3", runKey: "build:3", state: "Queued" },
+    { ...run, key: "request", kind: "Request", state: "Approval Requested", approvedByMe: true },
+    { ...run, key: "canceling", runKey: "build:4", state: "Cancellation Requested" },
+  ];
+  assert.deepEqual(
+    pipelineMenuRows(rows).map((row) => row.key),
+    ["request", "canceling", "build:2", "build:3"],
+  );
+  assert.deepEqual(
+    pipelineMenuRows(rows, false).map((row) => row.key),
+    ["request", "canceling", "build:3"],
+  );
+  assert.deepEqual(
+    pipelineMenuRows(rows.filter((row) => row.key !== "request")).map((row) => row.key),
+    ["canceling", "build:1", "build:2", "build:3"],
+  );
+  assert.equal(
+    matchesPipelineVisibility(
+      rows.find((row) => row.key === "request")!,
+      false,
+    ),
+    true,
+  );
+  assert.equal(
+    matchesPipelineVisibility(
+      rows.find((row) => row.key === "build:2")!,
+      false,
+    ),
+    false,
+  );
+});
+
+test("YAML personal approval discovery includes completed nested checkpoints but ignores retired attempts and history", async () => {
+  const approvalId = "3fefc2ed-4718-4446-9e98-000000000001";
+  const queried: string[] = [];
+  const api = client(
+    transport((url) => {
+      if (url.pathname.endsWith("build/definitions")) return collection();
+      if (url.pathname.endsWith("build/builds")) {
+        const completed = url.searchParams.get("statusFilter") === "completed";
+        return collection([
+          {
+            id: completed ? 9 : 10,
+            definition: { id: 1, name: "Deploy" },
+            status: completed ? "completed" : "inProgress",
+            result: completed ? "succeeded" : undefined,
+          },
+        ]);
+      }
+      if (url.pathname.endsWith("/timeline"))
+        return json({
+          records: [
+            { id: "old", identifier: "stage", attempt: 1, state: "completed", details: { id: "retired" } },
+            { id: "new", identifier: "stage", attempt: 2, state: "completed", details: { id: "nested" } },
+          ],
+        });
+      if (url.pathname.endsWith("/timeline/nested"))
+        return json({
+          records: [
+            { id: approvalId, type: "Checkpoint.Approval", state: "completed" },
+            {
+              id: "stale-task",
+              state: "inProgress",
+              task: { name: "ManualValidation" },
+              issues: [{ message: "This pipeline needs permission to access a resource." }],
+            },
+          ],
+        });
+      assert.ok(!url.pathname.endsWith("/retired"));
+      if (url.pathname.endsWith("pipelines/approvals")) {
+        queried.push(...(url.searchParams.get("approvalIds")?.split(",") ?? []));
+        return collection([
+          { id: approvalId, status: "approved", steps: [{ status: "approved", actualApprover: { id: guid } }] },
+        ]);
+      }
+      return json({}, 403);
+    }),
+  );
+  const data = await pipelines(api, now, true, viewer);
+  assert.deepEqual(queried, [approvalId]);
+  assert.equal(data.rows.find((row) => row.key === "build:10")?.approvedByMe, true);
+  assert.equal(data.rows.find((row) => row.key === "build:9")?.approvedByMe, false);
+  assert.deepEqual(
+    pipelineMenuRows(data.rows).map((row) => row.key),
+    ["build:10"],
+  );
+  assert.deepEqual(pipelineMenuRows(data.rows, false), []);
+  assert.equal(
+    data.rows.some((row) => row.kind === "Request"),
+    false,
+  );
+  assert.equal(
+    data.rows.some((row) => row.event === "approval"),
+    false,
+  );
+});
+
+test("classic active stages retain personal approval without pending requests and do not attribute stale attempts", async () => {
+  const api = client(
+    transport((url) => {
+      if (url.pathname.endsWith("definitions")) return collection([{ id: 1, name: "Deploy" }]);
+      if (url.pathname.endsWith("releases")) {
+        if (url.searchParams.has("environmentStatusFilter"))
+          assert.equal(url.searchParams.get("environmentStatusFilter"), "98");
+        return collection([
+          {
+            id: 2,
+            name: "Release 2",
+            status: "active",
+            releaseDefinition: { id: 1, name: "Deploy" },
+            environments: [
+              { id: 3, name: "Prod", status: "inProgress", deploySteps: [{ attempt: 2 }] },
+              { id: 4, name: "Queued", status: "queued", deploySteps: [{ attempt: 1 }] },
+              { id: 5, name: "Done", status: "succeeded", deploySteps: [{ attempt: 1 }] },
+              { id: 6, name: "Future", status: "notStarted" },
+            ],
+          },
+        ]);
+      }
+      if (url.pathname.endsWith("approvals"))
+        return collection(
+          url.searchParams.get("statusFilter") === "pending"
+            ? []
+            : [
+                {
+                  id: 10,
+                  release: { id: 2 },
+                  releaseEnvironment: { id: 3 },
+                  status: "approved",
+                  approvedBy: { id: guid },
+                  approvalType: "preDeploy",
+                  attempt: 2,
+                },
+                {
+                  id: 11,
+                  release: { id: 2 },
+                  releaseEnvironment: { id: 4 },
+                  status: "approved",
+                  approvedBy: { id: guid },
+                  approvalType: "preDeploy",
+                  attempt: 0,
+                },
+                {
+                  id: 12,
+                  release: { id: 2 },
+                  releaseEnvironment: { id: 5 },
+                  status: "approved",
+                  approvedBy: { id: guid },
+                  approvalType: "preDeploy",
+                  attempt: 1,
+                },
+              ],
+        );
+      return collection();
+    }),
+  );
+  const data = await classicReleases(api, now, false, viewer);
+  assert.equal(data.available, true);
+  assert.equal(data.rows.find((row) => row.key === "release:2:stage:3:2")?.approvedByMe, true);
+  assert.equal(data.rows.find((row) => row.key === "release:2:stage:4:1")?.approvedByMe, false);
+  assert.equal(data.rows.find((row) => row.key === "release:2:stage:5:1")?.approvedByMe, false);
+  assert.deepEqual(
+    pipelineMenuRows(data.rows).map((row) => row.key),
+    ["release:2:stage:3:2", "release:2:stage:4:1"],
+  );
+  assert.deepEqual(
+    pipelineMenuRows(data.rows, false).map((row) => row.key),
+    ["release:2:stage:4:1"],
+  );
+});
+
+test("classic releases awaiting other approvers appear after personal approval, even with no eligible pending request", async () => {
+  const item = {
+    id: 2,
+    name: "Release 2",
+    status: "active",
+    releaseDefinition: { id: 1, name: "Deploy" },
+    environments: [{ id: 3, name: "Prod", status: "notStarted", deploySteps: [{ attempt: 1 }] }],
+  };
+  const api = client(
+    transport((url) => {
+      if (url.pathname.endsWith("definitions")) return collection([{ id: 1, name: "Deploy" }]);
+      if (url.pathname.endsWith("releases")) return collection();
+      if (url.pathname.endsWith("/releases/2")) return json(item);
+      if (url.pathname.endsWith("approvals")) {
+        const approved = url.searchParams.get("statusFilter") === "approved";
+        return collection([
+          {
+            id: approved ? 10 : 11,
+            release: { id: 2 },
+            releaseEnvironment: { id: 3 },
+            status: approved ? "approved" : "pending",
+            approvedBy: approved ? { id: guid } : undefined,
+            approver: { id: group1 },
+            approvalType: "preDeploy",
+            attempt: 1,
+          },
+        ]);
+      }
+      return collection();
+    }),
+  );
+  const data = await classicReleases(api, now, false, viewer);
+  const visible = pipelineMenuRows(data.rows);
+  assert.equal(visible.length, 1);
+  assert.equal(visible[0].approvedByMe, true);
+  assert.equal(visible[0].state, "Queued");
+  assert.equal(visible[0].event, undefined);
+  assert.deepEqual(pipelineMenuRows(data.rows, false), []);
+});
+
+test("classic activity remains visible with an explicit note when optional approval details are unavailable", async () => {
+  const api = client(
+    transport((url) => {
+      if (url.pathname.endsWith("definitions")) return collection([{ id: 1, name: "Deploy" }]);
+      if (url.pathname.endsWith("releases"))
+        return collection([
+          {
+            id: 2,
+            name: "Release 2",
+            status: "active",
+            releaseDefinition: { id: 1, name: "Deploy" },
+            environments: [{ id: 3, name: "Prod", status: "inProgress" }],
+          },
+        ]);
+      if (url.pathname.endsWith("approvals")) return json({}, 403);
+      return collection();
+    }),
+  );
+  const data = await classicReleases(api, now, false, viewer);
+  assert.equal(pipelineMenuRows(data.rows).length, 1);
+  assert.ok(data.notes?.some((note) => note.includes("approval details could not be read")));
+  assert.equal(
+    data.rows.some((row) => row.approvedByMe),
+    false,
+  );
 });

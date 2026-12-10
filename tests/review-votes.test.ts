@@ -12,7 +12,7 @@ test("all Azure DevOps review votes have distinct icons and labels", () => {
   assert.deepEqual(voteState(1), voteState(0));
 });
 
-test("PRs show each direct or group vote state once in a stable order", () => {
+test("PRs show non-approval direct or group vote states once in a stable order", () => {
   assert.deepEqual(
     reviewVotes({
       assignments: [
@@ -24,6 +24,25 @@ test("PRs show each direct or group vote state once in a stable order", () => {
     }),
     [-5, 0, 10].map(voteState),
   );
+});
+
+test("every approving reviewer adds a checkmark, including approvals with suggestions", () => {
+  const assignments = [{ key: "direct", kind: "direct" as const, vote: 0, required: true }];
+  assert.deepEqual(reviewBadges({ assignments, approvalVotes: [10, 5, 10] }), [
+    voteState(0),
+    voteState(10),
+    { icon: "\u2705", label: "Approved With Suggestions" },
+    voteState(10),
+  ]);
+  assert.deepEqual(reviewBadges({ assignments, approvalVotes: [] }), [voteState(0)]);
+});
+
+test("cached PRs without complete reviewer votes repeat approval badges from available assignments", () => {
+  const assignments = [
+    { key: "direct", kind: "direct" as const, vote: 10, required: true },
+    { key: "group", kind: "group" as const, vote: 10, required: false },
+  ];
+  assert.deepEqual(reviewBadges({ assignments }), [voteState(10), voteState(10)]);
 });
 
 test("a required check failure appends one warning even on approved PRs", () => {

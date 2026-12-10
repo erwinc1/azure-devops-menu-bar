@@ -55,6 +55,19 @@ export const demoSnapshot: Snapshot = {
   ],
   rows: [
     {
+      key: "build:211",
+      runKey: "build:211",
+      pipelineId: "build:10",
+      pipeline: "Relay Deploy",
+      title: "Relay Deploy #211 / Production",
+      kind: "Run",
+      state: "Running",
+      approvedByMe: true,
+      branch: "main",
+      date: hoursAgo(0.5),
+      url: `${root}/_build/results?buildId=211`,
+    },
+    {
       key: "demo:approval",
       pipelineId: "build:10",
       pipeline: "Relay Deploy",
